@@ -870,12 +870,12 @@ pub(crate) fn test_multi_partitioned_override_schema() -> SchemaRef {
 mod tests {
     use arrow::{
         array::{
-            AsArray, BooleanArray, Date32Array, Int32Array, Int64Array, StringArray,
+            AsArray, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array, StringArray,
             TimestampMillisecondArray,
         },
         datatypes::{
-            DataType as ArrowDataType, Field as ArrowField, Int64Type, Schema as ArrowSchema,
-            TimeUnit,
+            DataType as ArrowDataType, Field as ArrowField, Float64Type, Int64Type,
+            Schema as ArrowSchema, TimeUnit,
         },
         record_batch::RecordBatch,
     };
@@ -1720,6 +1720,50 @@ mod tests {
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_nan_is_not_read_as_equal_float_bounds() -> TestResult {
+        // Parquet leaves NaN out of float min/max, so this file records min = max = 9.0 (#5007).
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "f",
+            ArrowDataType::Float64,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Float64Array::from(vec![f64::NAN, 9.0]))],
+        )?;
+        let table = crate::DeltaTable::new_in_memory()
+            .write(vec![batch])
+            .await?;
+        let provider = DeltaScan::new(
+            table.snapshot()?.snapshot().snapshot().clone(),
+            DeltaScanConfig::default(),
+        )?
+        .with_log_store(table.log_store());
+        let session = Arc::new(create_session().into_inner());
+        session.register_table("delta_table", Arc::new(provider))?;
+
+        let batches = session
+            .sql("SELECT f FROM delta_table WHERE f < 10.0")
+            .await?
+            .collect()
+            .await?;
+
+        let nines = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .filter(|value| *value == 9.0)
+            .count();
+        assert_eq!(nines, 1);
         Ok(())
     }
 
