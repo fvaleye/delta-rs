@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, TimeUnit};
-use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::assert_batches_sorted_eq;
 use datafusion::common::Result as DFResult;
+use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::planner::TypePlanner;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
@@ -135,8 +134,7 @@ async fn read_widened_values(
         .await?
         .table_provider()
         .await?;
-    ctx.register_table("t", provider)?;
-    let actual = ctx.sql("SELECT * FROM t").await?.collect().await?;
+    let actual = ctx.read_table(provider)?;
 
     let expected_data = path
         .parent()
@@ -149,11 +147,18 @@ async fn read_widened_values(
             expected_data.to_str().unwrap(),
             ParquetReadOptions::default(),
         )
-        .await?
-        .collect()
         .await?;
-    let expected = pretty_format_batches(&expected)?.to_string();
-    assert_batches_sorted_eq!(expected.lines().collect::<Vec<_>>(), &actual);
+    let actual_schema = actual.schema().clone().strip_qualifiers();
+    let expected_schema = expected.schema().clone().strip_qualifiers();
+    assert!(
+        actual_schema.logically_equivalent_names_and_types(&expected_schema),
+        "{name}: {actual_schema} differs from {expected_schema}"
+    );
+    assert_eq!(
+        batches_to_sort_string(&actual.collect().await?),
+        batches_to_sort_string(&expected.collect().await?),
+        "{name}"
+    );
     Ok(())
 }
 

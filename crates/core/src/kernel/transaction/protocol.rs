@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::TableFeature;
+
+mod type_widening;
 
 use super::{TableReference, TransactionError};
 #[cfg(feature = "nanosecond-timestamps")]
@@ -195,11 +198,25 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    /// Check if delta-rs can read form the given delta table.
+    /// Check if delta-rs can read the given table snapshot.
     pub fn can_read_from(&self, snapshot: &dyn TableReference) -> Result<(), TransactionError> {
-        self.can_read_from_protocol(snapshot.protocol())
+        self.can_read_table(snapshot.eager_snapshot().table_configuration())
     }
 
+    pub(crate) fn can_read_table(
+        &self,
+        config: &TableConfiguration,
+    ) -> Result<(), TransactionError> {
+        self.can_read_from_protocol(config.protocol())?;
+        if config.is_feature_supported(&TableFeature::TypeWidening)
+            || config.is_feature_supported(&TableFeature::TypeWideningPreview)
+        {
+            type_widening::validate(config)?;
+        }
+        Ok(())
+    }
+
+    /// Check the protocol feature list. Use [`Self::can_read_from`] to check a table's schema too.
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         trace!(
             "validating that min reader version {} can be read",
