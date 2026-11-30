@@ -82,9 +82,9 @@ use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, ge
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, ResolvedSessionStateKind,
+    SessionFallbackPolicy, SessionResolveContext, create_session, normalize_path_as_file_id,
+    resolve_file_column_name, resolve_session_state, update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
@@ -710,6 +710,7 @@ impl ExtensionPlanner for MergeMetricExtensionPlanner {
             return Ok(Some(Arc::new(SourceStatsExec::new(
                 Arc::clone(&physical_inputs[0]),
                 Arc::clone(&source_stats.collector),
+                source_stats.hide_byte_size,
             ))));
         }
 
@@ -850,6 +851,7 @@ async fn execute(
     log_store: LogStoreRef,
     snapshot: EagerSnapshot,
     state: SessionState,
+    use_default_session: bool,
     writer_properties: DeltaWriterProperties,
     mut commit_properties: CommitProperties,
     safe_cast: bool,
@@ -1073,6 +1075,13 @@ async fn execute(
             node: Arc::new(SourceStats {
                 input: source.clone(),
                 collector: Arc::clone(collector).into(),
+                // Caller sessions keep DataFusion's own join planning (see `into_future`). So
+                // does a target without row counts, which DataFusion could not compare.
+                hide_byte_size: use_default_session
+                    && snapshot
+                        .log_data()
+                        .iter()
+                        .all(|file| file.num_records().is_some()),
             }),
         }),
         None => source.clone(),
@@ -2010,7 +2019,7 @@ impl std::future::IntoFuture for MergeBuilder {
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
-                let (mut state, _) = resolve_session_state(
+                let (mut state, session_kind) = resolve_session_state(
                     this.state.as_deref(),
                     this.session_fallback_policy,
                     || {
@@ -2045,6 +2054,11 @@ impl std::future::IntoFuture for MergeBuilder {
                     log_store,
                     snapshot,
                     state,
+                    matches!(
+                        session_kind,
+                        ResolvedSessionStateKind::NoSessionProvided
+                            | ResolvedSessionStateKind::InternalDefaultsIncompatibleSession
+                    ),
                     this.writer_properties,
                     this.commit_properties,
                     this.safe_cast,
