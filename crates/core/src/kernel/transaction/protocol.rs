@@ -908,6 +908,37 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "datafusion")]
+    #[rstest::rstest]
+    #[case(TableFeature::TypeWidening)]
+    #[case(TableFeature::TypeWideningPreview)]
+    #[tokio::test]
+    async fn rejects_unsupported_change_in_nested_field(#[case] feature: TableFeature) {
+        let history = serde_json::json!([
+            {"fromType": "long", "toType": "integer"},
+            {"fromType": "integer", "toType": "double"}
+        ]);
+        let amount = StructField::nullable("amount", DeltaDataType::DOUBLE).with_metadata([(
+            "delta.typeChanges",
+            crate::kernel::MetadataValue::Other(history),
+        )]);
+        let nested = Schema::try_new([amount]).unwrap();
+        let schema = Schema::try_new([StructField::nullable("item", nested)]).unwrap();
+        let snapshot = DeltaTableState::from_actions(vec![
+            ProtocolInner::new(3, 7)
+                .append_reader_features([feature.clone()])
+                .append_writer_features([feature])
+                .as_kernel()
+                .into(),
+            ActionFactory::metadata(&schema, None::<Vec<&str>>, None).into(),
+        ])
+        .await
+        .unwrap();
+
+        let err = INSTANCE.can_read_from(snapshot.snapshot()).unwrap_err();
+        assert!(err.to_string().contains("amount"), "{err}");
+    }
+
     #[tokio::test]
     async fn test_check_can_write_variant_requires_table_feature() {
         let checker = ProtocolChecker::new(
