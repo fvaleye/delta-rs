@@ -296,6 +296,8 @@ fn extract_file_statistics(
                             extract_precision(&min_values, f.name()),
                             scan_config,
                         );
+                        let null_count =
+                            adjust_float_null_count(&min_value, &max_value, null_count);
 
                         ColumnStatistics {
                             null_count,
@@ -329,6 +331,26 @@ fn physical_precision(
         Precision::Exact(v) => Precision::Exact(scan_config.map_scalar_value(v)),
         Precision::Inexact(v) => Precision::Inexact(scan_config.map_scalar_value(v)),
         Precision::Absent => Precision::Absent,
+    }
+}
+
+/// Downgrade the null count of a float column whose min and max are equal.
+///
+/// Parquet leaves NaN out of float min/max, so equal bounds do not prove a
+/// constant column. An inexact null count stops DataFusion from
+/// constant-folding it (#5007); min/max pruning still applies.
+// TODO: remove when apache/datafusion#26490 is fixed.
+fn adjust_float_null_count(
+    min_value: &Precision<ScalarValue>,
+    max_value: &Precision<ScalarValue>,
+    null_count: Precision<usize>,
+) -> Precision<usize> {
+    match (min_value, max_value) {
+        (
+            Precision::Exact(min @ (ScalarValue::Float32(Some(_)) | ScalarValue::Float64(Some(_)))),
+            Precision::Exact(max),
+        ) if min == max => null_count.to_inexact(),
+        _ => null_count,
     }
 }
 
