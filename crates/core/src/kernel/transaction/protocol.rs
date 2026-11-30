@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use delta_kernel::table_configuration::TableConfiguration;
 use delta_kernel::table_features::TableFeature;
+
+mod type_widening;
 
 use super::{TableReference, TransactionError};
 #[cfg(feature = "nanosecond-timestamps")]
@@ -195,11 +198,25 @@ impl ProtocolChecker {
         Ok(())
     }
 
-    /// Check if delta-rs can read form the given delta table.
+    /// Check if delta-rs can read the given table snapshot.
     pub fn can_read_from(&self, snapshot: &dyn TableReference) -> Result<(), TransactionError> {
-        self.can_read_from_protocol(snapshot.protocol())
+        self.can_read_table(snapshot.eager_snapshot().table_configuration())
     }
 
+    pub(crate) fn can_read_table(
+        &self,
+        config: &TableConfiguration,
+    ) -> Result<(), TransactionError> {
+        self.can_read_from_protocol(config.protocol())?;
+        if config.is_feature_supported(&TableFeature::TypeWidening)
+            || config.is_feature_supported(&TableFeature::TypeWideningPreview)
+        {
+            type_widening::validate(config)?;
+        }
+        Ok(())
+    }
+
+    /// Check the protocol feature list. Use [`Self::can_read_from`] to check a table's schema too.
     pub fn can_read_from_protocol(&self, protocol: &Protocol) -> Result<(), TransactionError> {
         trace!(
             "validating that min reader version {} can be read",
@@ -342,6 +359,8 @@ pub static INSTANCE: LazyLock<ProtocolChecker> = LazyLock::new(|| {
     #[cfg(feature = "datafusion")]
     {
         reader_features.insert(TableFeature::ColumnMapping);
+        reader_features.insert(TableFeature::TypeWidening);
+        reader_features.insert(TableFeature::TypeWideningPreview);
     }
 
     let mut writer_features = HashSet::new();
@@ -904,6 +923,37 @@ mod tests {
             TransactionError::UnsupportedTableFeatures(features)
                 if features == vec![TableFeature::VariantShreddingPreview]
         ));
+    }
+
+    #[cfg(feature = "datafusion")]
+    #[rstest::rstest]
+    #[case(TableFeature::TypeWidening)]
+    #[case(TableFeature::TypeWideningPreview)]
+    #[tokio::test]
+    async fn rejects_unsupported_change_in_nested_field(#[case] feature: TableFeature) {
+        let history = serde_json::json!([
+            {"fromType": "long", "toType": "integer"},
+            {"fromType": "integer", "toType": "double"}
+        ]);
+        let amount = StructField::nullable("amount", DeltaDataType::DOUBLE).with_metadata([(
+            "delta.typeChanges",
+            crate::kernel::MetadataValue::Other(history),
+        )]);
+        let nested = Schema::try_new([amount]).unwrap();
+        let schema = Schema::try_new([StructField::nullable("item", nested)]).unwrap();
+        let snapshot = DeltaTableState::from_actions(vec![
+            ProtocolInner::new(3, 7)
+                .append_reader_features([feature.clone()])
+                .append_writer_features([feature])
+                .as_kernel()
+                .into(),
+            ActionFactory::metadata(&schema, None::<Vec<&str>>, None).into(),
+        ])
+        .await
+        .unwrap();
+
+        let err = INSTANCE.can_read_from(snapshot.snapshot()).unwrap_err();
+        assert!(err.to_string().contains("amount"), "{err}");
     }
 
     #[tokio::test]
