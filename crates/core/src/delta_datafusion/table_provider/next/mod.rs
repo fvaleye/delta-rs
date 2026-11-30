@@ -38,7 +38,7 @@ use datafusion::{
     logical_expr::LogicalPlan,
     physical_plan::ExecutionPlan,
 };
-use delta_kernel::{Engine, table_configuration::TableConfiguration, table_features::TableFeature};
+use delta_kernel::{Engine, table_configuration::TableConfiguration};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -51,7 +51,7 @@ use crate::DeltaTableError;
 use crate::delta_datafusion::DeltaScanConfig;
 use crate::delta_datafusion::engine::DataFusionEngine;
 use crate::delta_datafusion::table_provider::TableProviderBuilder;
-use crate::kernel::transaction::{PROTOCOL, TransactionError};
+use crate::kernel::transaction::PROTOCOL;
 use crate::kernel::{Add, EagerSnapshot, SendableScanMetadataStream, Snapshot};
 use crate::logstore::LogStoreRef;
 use crate::protocol::SaveMode;
@@ -520,7 +520,8 @@ impl DeltaScan {
     /// the scan and provider (public) schemas, including the optional file-id column.
     pub fn new(snapshot: impl Into<SnapshotWrapper>, config: DeltaScanConfig) -> Result<Self> {
         let snapshot = snapshot.into();
-        Self::validate_supported_reader_features(&snapshot)
+        PROTOCOL
+            .can_read_table(snapshot.table_configuration())
             .map_err(crate::DeltaTableError::from)?;
         let scan_schema = config.table_schema(snapshot.table_configuration())?;
         let full_schema = if let Some(file_id_column) =
@@ -615,27 +616,11 @@ impl DeltaScan {
         self
     }
 
-    fn validate_supported_reader_features(
-        snapshot: &SnapshotWrapper,
-    ) -> std::result::Result<(), TransactionError> {
-        match PROTOCOL.can_read_from_protocol(snapshot.snapshot().protocol()) {
-            Ok(()) => Ok(()),
-            Err(TransactionError::UnsupportedTableFeatures(features))
-                if features.as_slice() == [TableFeature::ColumnMapping]
-                    && snapshot
-                        .table_configuration()
-                        .is_feature_enabled(&TableFeature::ColumnMapping) =>
-            {
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
     fn ensure_read_ready(&self, session: &dyn Session) -> Result<()> {
         // DataFusion codec deserialization bypasses DeltaScan::new.
         // Keep protocol checks on read entry points.
-        Self::validate_supported_reader_features(&self.snapshot)
+        PROTOCOL
+            .can_read_table(self.snapshot.table_configuration())
             .map_err(crate::DeltaTableError::from)?;
         if let Some(log_store) = &self.log_store {
             super::update_datafusion_session(session, log_store.as_ref())?;
@@ -899,6 +884,7 @@ mod tests {
     };
     use datafusion_datasource::file::FileSource as _;
     use datafusion_datasource::source::DataSourceExec;
+    use delta_kernel::table_features::TableFeature;
     use futures::{StreamExt as _, TryStreamExt as _};
     use parquet::file::reader::FileReader as _;
     use parquet::file::serialized_reader::SerializedFileReader;
@@ -1117,8 +1103,8 @@ mod tests {
             .with_columns(schema.fields().cloned())
             .with_actions(vec![Action::Protocol(
                 ProtocolInner::new(3, 7)
-                    .append_reader_features([TableFeature::TypeWidening])
-                    .append_writer_features([TableFeature::TypeWidening])
+                    .append_reader_features([TableFeature::VariantShreddingPreview])
+                    .append_writer_features([TableFeature::VariantShreddingPreview])
                     .as_kernel(),
             )])
             .await

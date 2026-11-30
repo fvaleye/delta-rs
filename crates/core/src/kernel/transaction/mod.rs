@@ -211,6 +211,15 @@ pub enum TransactionError {
     #[error("Unsupported table features required: {0:?}")]
     UnsupportedTableFeatures(Vec<TableFeature>),
 
+    /// The field's type change history is malformed or contains a change delta-rs cannot read.
+    #[error("Unsupported delta.typeChanges on field '{field}': {reason}")]
+    UnsupportedTypeChanges {
+        /// Field that owns the type change history.
+        field: String,
+        /// Why the reader cannot apply the recorded changes.
+        reason: String,
+    },
+
     /// Error returned when table features are required but not specified
     #[error("Table features must be specified, please specify: {0:?}")]
     TableFeaturesRequired(TableFeature),
