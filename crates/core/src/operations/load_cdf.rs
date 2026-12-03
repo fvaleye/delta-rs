@@ -39,6 +39,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
+use delta_kernel::Engine;
 use delta_kernel::table_features::ColumnMappingMode;
 use object_store::path::Path;
 use std::collections::HashMap;
@@ -525,6 +526,7 @@ impl CdfLoadBuilder {
         &self,
         schema: SchemaRef,
         specs: Vec<CdcDataSpec<F>>,
+        engine: &Arc<dyn Engine>,
         table_partition_cols: &[String],
         action_type: Option<ScalarValue>,
         metrics: &ExecutionPlanMetricsSet,
@@ -547,7 +549,7 @@ impl CdfLoadBuilder {
                         .with_partition_values(new_part_values.clone());
 
                 if let Some(access_plan) = create_file_scan_plan(
-                    Arc::clone(&self.log_store.engine()),
+                    Arc::clone(engine),
                     action,
                     self.log_store.table_root_url(),
                     Arc::clone(&self.parquet_metadata_cache),
@@ -666,13 +668,21 @@ impl CdfLoadBuilder {
         let metrics = metrics.unwrap_or_default();
 
         let cdc_file_groups = self
-            .create_file_groups(schema.clone(), cdc, partition_values, None, &metrics)
+            .create_file_groups(
+                schema.clone(),
+                cdc,
+                &engine,
+                partition_values,
+                None,
+                &metrics,
+            )
             .await?;
 
         let mut add_file_groups = self
             .create_file_groups(
                 schema.clone(),
                 add,
+                &engine,
                 partition_values,
                 Self::get_add_action_type(),
                 &metrics,
@@ -683,6 +693,7 @@ impl CdfLoadBuilder {
             .create_file_groups(
                 schema.clone(),
                 remove,
+                &engine,
                 partition_values,
                 Self::get_remove_action_type(),
                 &metrics,
@@ -762,6 +773,37 @@ pub(crate) mod tests {
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
+
+    #[tokio::test]
+    async fn cdf_engine_requests_do_not_grow_with_the_file_count() -> TestResult {
+        use crate::test_utils::catalog_managed::CatalogManagedTestStore;
+        use std::sync::atomic::Ordering;
+
+        let path = Path::new("../test/tests/data/cdf-table-non-partitioned");
+        let url = Url::from_directory_path(std::fs::canonicalize(path)?).unwrap();
+        let table = DeltaTable::try_from_url(url).await?;
+        let store = CatalogManagedTestStore::new(table.log_store());
+        let latest = table.version().unwrap();
+        let table = DeltaTable {
+            log_store: store.clone(),
+            ..table
+        };
+        let builder = table.scan_cdf().with_starting_version(0);
+        let state = SessionContext::new().state();
+
+        builder
+            .clone()
+            .with_ending_version(0)
+            .build(&state, None)
+            .await?;
+        let first = store.engine_calls.swap(0, Ordering::Relaxed);
+        builder
+            .with_ending_version(latest)
+            .build(&state, None)
+            .await?;
+        assert_eq!(store.engine_calls.load(Ordering::Relaxed), first);
+        Ok(())
+    }
 
     /// Regression test for partition pruning in `load_cdf`.
     ///

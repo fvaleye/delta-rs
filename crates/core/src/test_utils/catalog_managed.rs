@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use delta_kernel::Engine;
@@ -14,6 +14,7 @@ use crate::{DeltaResult, DeltaTable, DeltaTableError};
 #[derive(Debug)]
 pub(crate) struct CatalogManagedTestStore {
     inner: LogStoreRef,
+    pub(crate) engine_calls: AtomicUsize,
     pub(crate) fail_catalog_tail: AtomicBool,
     pub(crate) fail_publish: AtomicBool,
     pub(crate) published_up_to: AtomicI64,
@@ -23,6 +24,7 @@ impl CatalogManagedTestStore {
     pub(crate) fn new(inner: LogStoreRef) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            engine_calls: AtomicUsize::new(0),
             fail_catalog_tail: AtomicBool::new(false),
             fail_publish: AtomicBool::new(false),
             published_up_to: AtomicI64::new(-1),
@@ -73,6 +75,7 @@ impl LogStore for CatalogManagedTestStore {
     }
 
     fn engine(&self) -> Arc<dyn Engine> {
+        self.engine_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.engine()
     }
 
