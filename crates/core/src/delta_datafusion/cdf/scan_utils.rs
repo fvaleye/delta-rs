@@ -447,14 +447,14 @@ async fn access_plan_for_selection(
 /// The deletion vector of such an action marks the rows that are not part of the file, so the
 /// plan reads the unmarked rows.
 pub async fn create_file_scan_plan<F: FileAction>(
-    engine: Arc<dyn Engine>,
+    engine: &Arc<dyn Engine>,
     file_action: F,
     table_root_url: Url,
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
 ) -> DeltaResult<Option<ParquetAccessPlan>> {
     if let Some(dv) = file_action.deletion_vector() {
-        let tree_map = read_dv_treemap(Some(dv), &engine, &table_root_url)?;
+        let tree_map = read_dv_treemap(Some(dv), engine, &table_root_url)?;
         return Ok(Some(
             access_plan_for_selection(
                 tree_map,

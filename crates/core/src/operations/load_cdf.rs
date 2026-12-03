@@ -549,7 +549,7 @@ impl CdfLoadBuilder {
                         .with_partition_values(new_part_values.clone());
 
                 if let Some(access_plan) = create_file_scan_plan(
-                    Arc::clone(engine),
+                    engine,
                     action,
                     self.log_store.table_root_url(),
                     Arc::clone(&self.parquet_metadata_cache),
@@ -779,29 +779,32 @@ pub(crate) mod tests {
         use crate::test_utils::catalog_managed::CatalogManagedTestStore;
         use std::sync::atomic::Ordering;
 
-        let path = Path::new("../test/tests/data/cdf-table-non-partitioned");
-        let url = Url::from_directory_path(std::fs::canonicalize(path)?).unwrap();
-        let table = DeltaTable::try_from_url(url).await?;
+        let table = crate::open_table(crate::ensure_table_uri(
+            "../test/tests/data/cdf-table-non-partitioned",
+        )?)
+        .await?;
         let store = CatalogManagedTestStore::new(table.log_store());
-        let latest = table.version().unwrap();
         let table = DeltaTable {
             log_store: store.clone(),
             ..table
         };
-        let builder = table.scan_cdf().with_starting_version(0);
+        let builder = table.scan_cdf();
         let state = SessionContext::new().state();
+        let engine_calls_for_version = async |version| -> DeltaResult<usize> {
+            builder
+                .clone()
+                .with_starting_version(version)
+                .with_ending_version(version)
+                .build(&state, None)
+                .await?;
+            Ok(store.engine_calls.swap(0, Ordering::Relaxed))
+        };
 
-        builder
-            .clone()
-            .with_ending_version(0)
-            .build(&state, None)
-            .await?;
-        let first = store.engine_calls.swap(0, Ordering::Relaxed);
-        builder
-            .with_ending_version(latest)
-            .build(&state, None)
-            .await?;
-        assert_eq!(store.engine_calls.load(Ordering::Relaxed), first);
+        // Version 1 has three CDC files and version 3 has one.
+        assert_eq!(
+            engine_calls_for_version(1).await?,
+            engine_calls_for_version(3).await?
+        );
         Ok(())
     }
 
