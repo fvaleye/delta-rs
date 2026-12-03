@@ -596,30 +596,21 @@ impl<'a> ConflictChecker<'a> {
     fn check_for_deleted_files_against_current_txn_read_files(
         &self,
     ) -> Result<(), CommitConflictError> {
-        // Fail if files have been deleted that the txn read.
-        let read_file_path: HashSet<String> = self
-            .txn_info
-            .read_files()?
-            .map(|f| f.path.clone())
-            .collect();
-
-        // Only consider removals with data_change = true as conflicts.
-        // Removals with data_change = false (e.g., from OPTIMIZE/compaction)
-        // don't change the logical data, only the physical layout, so they
-        // shouldn't conflict with concurrent read operations.
-        let removed_files_with_data_change: Vec<Remove> = self
+        let mut read_files = self.txn_info.read_files()?;
+        // Compaction removes files without changing the logical data read by the transaction.
+        let removed_paths: HashSet<_> = self
             .winning_commit_summary
-            .removed_files()
-            .into_iter()
-            .filter(|r| r.data_change)
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Remove(remove) if remove.data_change => Some(remove.path.as_str()),
+                _ => None,
+            })
             .collect();
 
-        let deleted_read_overlap = removed_files_with_data_change
-            .iter()
-            .find(|f| read_file_path.contains(&f.path));
-
-        if deleted_read_overlap.is_some()
-            || (!removed_files_with_data_change.is_empty() && self.txn_info.read_whole_table())
+        if !removed_paths.is_empty()
+            && (self.txn_info.read_whole_table()
+                || read_files.any(|file| removed_paths.contains(file.path.as_str())))
         {
             Err(CommitConflictError::ConcurrentDeleteRead)
         } else {
