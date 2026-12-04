@@ -325,14 +325,11 @@ impl WinningCommitSummary {
             .collect()
     }
 
-    pub fn removed_files(&self) -> Vec<Remove> {
-        self.actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::Remove(remove) => Some(remove.clone()),
-                _ => None,
-            })
-            .collect()
+    pub fn removed_files(&self) -> impl Iterator<Item = &Remove> {
+        self.actions.iter().filter_map(|action| match action {
+            Action::Remove(remove) => Some(remove),
+            _ => None,
+        })
     }
 
     pub fn added_files(&self) -> Vec<Add> {
@@ -600,12 +597,9 @@ impl<'a> ConflictChecker<'a> {
         // Compaction removes files without changing the logical data read by the transaction.
         let removed_paths: HashSet<_> = self
             .winning_commit_summary
-            .actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::Remove(remove) if remove.data_change => Some(remove.path.as_str()),
-                _ => None,
-            })
+            .removed_files()
+            .filter(|remove| remove.data_change)
+            .map(|remove| remove.path.as_str())
             .collect();
 
         if !removed_paths.is_empty()
@@ -636,7 +630,6 @@ impl<'a> ConflictChecker<'a> {
         let winning_deleted_files: HashSet<String> = self
             .winning_commit_summary
             .removed_files()
-            .iter()
             .map(|r| r.path.clone())
             .collect();
         let intersection: HashSet<&String> = txn_deleted_files
