@@ -522,9 +522,9 @@ impl Snapshot {
     ) -> BoxStream<'_, DeltaResult<LogicalFileView>> {
         self.files_with_stats_policy(log_store, options.predicate, options.stats)
             .map_ok(|batch| {
-                futures::stream::iter(0..batch.num_rows()).map(move |idx| {
-                    Ok::<_, DeltaTableError>(LogicalFileView::new(batch.clone(), idx))
-                })
+                futures::stream::iter(
+                    LogicalFileView::from_batch(batch).map(Ok::<_, DeltaTableError>),
+                )
             })
             .try_flatten()
             .boxed()
@@ -916,9 +916,9 @@ impl Snapshot {
     ) -> BoxStream<'_, DeltaResult<LogicalFileView>> {
         self.files(log_store, predicate)
             .map_ok(|batch| {
-                futures::stream::iter(0..batch.num_rows()).map(move |idx| {
-                    Ok::<_, DeltaTableError>(LogicalFileView::new(batch.clone(), idx))
-                })
+                futures::stream::iter(
+                    LogicalFileView::from_batch(batch).map(Ok::<_, DeltaTableError>),
+                )
             })
             .try_flatten()
             .boxed()
@@ -1845,13 +1845,8 @@ mod tests {
             )
             .await?
         {
-            for idx in 0..batch.num_rows() {
-                paths.push(
-                    LogicalFileView::new(batch.clone(), idx)
-                        .path_raw()
-                        .to_string(),
-                );
-            }
+            paths
+                .extend(LogicalFileView::from_batch(batch).map(|view| view.path_raw().to_string()));
         }
         paths.sort();
         Ok(paths)
@@ -2960,7 +2955,7 @@ mod tests {
                 .all(|batch| stats_parsed_field_names(batch) == vec!["numRecords"])
         );
 
-        let file = LogicalFileView::new(batches[0].clone(), 0);
+        let file = LogicalFileView::new(batches[0].clone().into(), 0);
         assert_eq!(file.num_records(), Some(3));
 
         let add = file.to_add();
@@ -3033,7 +3028,7 @@ mod tests {
             vec!["value"]
         );
 
-        let add = LogicalFileView::new(batches[0].clone(), 0).to_add();
+        let add = LogicalFileView::new(batches[0].clone().into(), 0).to_add();
         let stats = add
             .stats
             .expect("raw stats should be preserved for Add compatibility");

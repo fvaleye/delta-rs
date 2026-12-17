@@ -337,6 +337,7 @@ async fn for_each_selected_file(
         let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data)
             .map_err(DeltaTableError::from)?
             .into();
+        let batch = Arc::new(batch);
         // Delta Kernel may return a short selection vector. Missing entries are selected.
         selection_vector.resize(batch.num_rows(), true);
 

@@ -144,19 +144,19 @@ where
                     )))));
                 }
 
+                let scan_files = Arc::new(scan_files);
                 // Spawn tasks to read the deletion vectors from disk.
                 for (index, file) in ctx.files.iter().enumerate() {
                     if file.dv_info.has_vector() {
                         let engine = this.engine.clone();
                         let dv_info = file.dv_info.clone();
                         let file_url = file.meta.location.clone();
+                        let view = LogicalFileView::new(scan_files.clone(), index);
                         // Kernel's visitor reads JSON stats. Recover counts from structured stats.
-                        let num_records = file.num_records.or_else(|| {
-                            LogicalFileView::new(scan_files.clone(), index)
-                                .num_records()
-                                .map(|count| count as u64)
-                        });
-                        let cardinality = LogicalFileView::new(scan_files.clone(), index)
+                        let num_records = file
+                            .num_records
+                            .or_else(|| view.num_records().map(|count| count as u64));
+                        let cardinality = view
                             .deletion_vector_descriptor()
                             .map(|descriptor| descriptor.cardinality);
                         let Some(cardinality) = cardinality else {
@@ -236,88 +236,82 @@ fn extract_file_statistics(
     parsed_stats: RecordBatch,
     stats_projection: &StatsProjection,
 ) -> impl Iterator<Item = (Statistics, Option<StructData>)> {
-    (0..parsed_stats.num_rows())
-        .map(move |idx| LogicalFileView::new(parsed_stats.clone(), idx))
-        .map(move |view| {
-            let num_rows = view
-                .num_records()
-                .map(Precision::Exact)
-                .unwrap_or(Precision::Absent);
-            let total_byte_size = Precision::Exact(view.size() as usize);
+    LogicalFileView::from_batch(parsed_stats).map(move |view| {
+        let num_rows = view
+            .num_records()
+            .map(Precision::Exact)
+            .unwrap_or(Precision::Absent);
+        let total_byte_size = Precision::Exact(view.size() as usize);
 
-            let null_counts = extract_struct(view.null_counts());
-            let max_values = extract_struct(view.max_values());
-            let min_values = extract_struct(view.min_values());
+        let null_counts = extract_struct(view.null_counts());
+        let max_values = extract_struct(view.max_values());
+        let min_values = extract_struct(view.min_values());
 
-            // No predicate to prune on (#4522): every column entry would be `Absent`, so skip
-            // the full-width vector. num_rows/total_byte_size below are still kept.
-            let column_statistics = if !stats_projection.emits_any_column_stats() {
-                Vec::new()
-            } else {
-                scan.physical_schema()
-                    .fields()
-                    .map(|f| {
-                        let should_extract_stats =
-                            stats_projection.emits_top_level_column_stats(f.name());
+        // No predicate to prune on (#4522): every column entry would be `Absent`, so skip
+        // the full-width vector. num_rows/total_byte_size below are still kept.
+        let column_statistics = if !stats_projection.emits_any_column_stats() {
+            Vec::new()
+        } else {
+            scan.physical_schema()
+                .fields()
+                .map(|f| {
+                    let should_extract_stats =
+                        stats_projection.emits_top_level_column_stats(f.name());
 
-                        if !should_extract_stats {
-                            // Return unknown statistics for non-predicate columns
-                            return ColumnStatistics {
-                                null_count: Precision::Absent,
-                                max_value: Precision::Absent,
-                                min_value: Precision::Absent,
-                                sum_value: Precision::Absent,
-                                distinct_count: Precision::Absent,
-                                byte_size: Precision::Absent,
-                            };
-                        }
-
-                        // Extract statistics for predicate columns
-                        let null_count = if let Some(field_index) =
-                            null_counts.as_ref().and_then(|v| v.index_of(f.name()))
-                        {
-                            null_counts
-                                .as_ref()
-                                .map(|v| match v.values()[field_index] {
-                                    Scalar::Integer(int_val) => Precision::Exact(int_val as usize),
-                                    Scalar::Long(long_val) => Precision::Exact(long_val as usize),
-                                    _ => Precision::Absent,
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            Precision::Absent
-                        };
-
-                        let max_value = physical_precision(
-                            extract_precision(&max_values, f.name()),
-                            scan_config,
-                        );
-                        let min_value = physical_precision(
-                            extract_precision(&min_values, f.name()),
-                            scan_config,
-                        );
-
-                        ColumnStatistics {
-                            null_count,
-                            max_value,
-                            min_value,
+                    if !should_extract_stats {
+                        // Return unknown statistics for non-predicate columns
+                        return ColumnStatistics {
+                            null_count: Precision::Absent,
+                            max_value: Precision::Absent,
+                            min_value: Precision::Absent,
                             sum_value: Precision::Absent,
                             distinct_count: Precision::Absent,
                             byte_size: Precision::Absent,
-                        }
-                    })
-                    .collect_vec()
-            };
+                        };
+                    }
 
-            (
-                Statistics {
-                    num_rows,
-                    total_byte_size,
-                    column_statistics,
-                },
-                view.partition_values(),
-            )
-        })
+                    // Extract statistics for predicate columns
+                    let null_count = if let Some(field_index) =
+                        null_counts.as_ref().and_then(|v| v.index_of(f.name()))
+                    {
+                        null_counts
+                            .as_ref()
+                            .map(|v| match v.values()[field_index] {
+                                Scalar::Integer(int_val) => Precision::Exact(int_val as usize),
+                                Scalar::Long(long_val) => Precision::Exact(long_val as usize),
+                                _ => Precision::Absent,
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Precision::Absent
+                    };
+
+                    let max_value =
+                        physical_precision(extract_precision(&max_values, f.name()), scan_config);
+                    let min_value =
+                        physical_precision(extract_precision(&min_values, f.name()), scan_config);
+
+                    ColumnStatistics {
+                        null_count,
+                        max_value,
+                        min_value,
+                        sum_value: Precision::Absent,
+                        distinct_count: Precision::Absent,
+                        byte_size: Precision::Absent,
+                    }
+                })
+                .collect_vec()
+        };
+
+        (
+            Statistics {
+                num_rows,
+                total_byte_size,
+                column_statistics,
+            },
+            view.partition_values(),
+        )
+    })
 }
 
 #[inline]
@@ -466,6 +460,7 @@ fn apply_file_selection(
 ) -> DeltaResult<ScanMetadata> {
     let (data, mut selection_vector) = scan_data.scan_files.into_parts();
     let batch: RecordBatch = ArrowEngineData::try_from_engine_data(data)?.into();
+    let batch = Arc::new(batch);
 
     // Kernel allows a shorter selection vector; missing entries are implicitly true.
     selection_vector.resize(batch.num_rows(), true);
@@ -480,8 +475,10 @@ fn apply_file_selection(
         }
     }
 
-    scan_data.scan_files =
-        FilteredEngineData::try_new(Box::new(ArrowEngineData::new(batch)), selection_vector)?;
+    scan_data.scan_files = FilteredEngineData::try_new(
+        Box::new(ArrowEngineData::new(Arc::unwrap_or_clone(batch))),
+        selection_vector,
+    )?;
     Ok(scan_data)
 }
 

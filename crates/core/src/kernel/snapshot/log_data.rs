@@ -88,9 +88,10 @@ impl<'a> LogDataHandler<'a> {
 
     /// Iterate over each file as a [`LogicalFileView`] without materializing all of them at once.
     pub fn iter(&self) -> impl Iterator<Item = LogicalFileView> + '_ {
-        self.data.iter().flat_map(|batch| {
-            (0..batch.num_rows()).map(move |idx| LogicalFileView::new(batch.clone(), idx))
-        })
+        self.data
+            .iter()
+            .cloned()
+            .flat_map(LogicalFileView::from_batch)
     }
 }
 
@@ -100,9 +101,7 @@ impl IntoIterator for LogDataHandler<'_> {
 
     fn into_iter(self) -> Self::IntoIter {
         let owned = self.data.to_vec();
-        Box::new(owned.into_iter().flat_map(|batch| {
-            (0..batch.num_rows()).map(move |idx| LogicalFileView::new(batch.clone(), idx))
-        }))
+        Box::new(owned.into_iter().flat_map(LogicalFileView::from_batch))
     }
 }
 

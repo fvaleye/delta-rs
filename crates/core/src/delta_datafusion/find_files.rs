@@ -546,9 +546,9 @@ async fn scan_memory_table(
     let add_action_batches = snapshot.active_add_batches(log_store, options).await?;
     let actions: Vec<Add> = add_action_batches
         .iter()
-        .flat_map(|batch| {
-            (0..batch.num_rows()).map(|idx| LogicalFileView::new(batch.clone(), idx).to_add())
-        })
+        .cloned()
+        .flat_map(LogicalFileView::from_batch)
+        .map(|file| file.to_add())
         .collect_vec();
 
     let partition_batches = snapshot.active_add_partition_batches_from(&add_action_batches)?;

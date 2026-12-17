@@ -683,10 +683,9 @@ impl SelectedFileScanFactory {
             .into_iter()
             .flat_map(|materialized_files| materialized_files.batches.iter().enumerate())
             .flat_map(|(batch_index, batch)| {
-                (0..batch.num_rows()).map(move |row| {
-                    let path = LogicalFileView::new(batch.clone(), row).path().into_owned();
-                    (path, (batch_index, row))
-                })
+                LogicalFileView::from_batch(batch.clone())
+                    .enumerate()
+                    .map(move |(row, file)| (file.path().into_owned(), (batch_index, row)))
             })
             .collect();
         Self {

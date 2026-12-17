@@ -101,14 +101,19 @@ static DV_FIELD_INDICES: LazyLock<HashMap<&'static str, usize>> = LazyLock::new(
 /// file properties without unnecessary data copies.
 #[derive(Clone)]
 pub struct LogicalFileView {
-    files: RecordBatch,
+    files: Arc<RecordBatch>,
     index: usize,
 }
 
 impl LogicalFileView {
     /// Creates a new view into the specified file entry.
-    pub(crate) fn new(files: RecordBatch, index: usize) -> Self {
+    pub(crate) fn new(files: Arc<RecordBatch>, index: usize) -> Self {
         Self { files, index }
+    }
+
+    pub(crate) fn from_batch(batch: RecordBatch) -> impl Iterator<Item = Self> {
+        let files = Arc::new(batch);
+        (0..files.num_rows()).map(move |index| Self::new(files.clone(), index))
     }
 
     /// Returns the file path with URL decoding applied.
@@ -636,7 +641,7 @@ mod tests {
 
         let batch =
             RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap();
-        LogicalFileView::new(batch, 0)
+        LogicalFileView::new(batch.into(), 0)
     }
 
     fn logical_file_view_with_partial_stats(full_stats_json: &str) -> LogicalFileView {
@@ -752,7 +757,7 @@ mod tests {
         columns[fcv_idx] = Arc::new(StructArray::new(fcv_fields, children, None));
 
         let batch = RecordBatch::try_new(Arc::new(base_schema), columns).unwrap();
-        LogicalFileView::new(batch, 0)
+        LogicalFileView::new(batch.into(), 0)
     }
 
     fn partition_identity_schema() -> StructType {
@@ -871,7 +876,7 @@ mod tests {
         assert!(!files.is_empty(), "Should have test files");
 
         let first_batch = &files[0];
-        let view = LogicalFileView::new(first_batch.clone(), 0);
+        let view = LogicalFileView::new(first_batch.clone().into(), 0);
 
         // Test basic properties
         assert!(!view.path().is_empty());
