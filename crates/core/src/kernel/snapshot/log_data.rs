@@ -108,6 +108,7 @@ impl IntoIterator for LogDataHandler<'_> {
 
 #[cfg(feature = "datafusion")]
 mod datafusion {
+    use std::borrow::Cow;
     use std::collections::HashSet;
     use std::sync::Arc;
 
@@ -403,36 +404,31 @@ mod datafusion {
                 ))
                 .ok()?;
 
-            let mut contains = Vec::with_capacity(partition_values.len());
-
-            // TODO: this was inspired by parquet's BloomFilter pruning, decide if we should
-            //  just convert to Vec<String> for a subset of column types and use .contains
-            fn check_scalar(pv: &str, value: &ScalarValue) -> bool {
+            fn partition_literal(value: &ScalarValue) -> Cow<'_, str> {
                 match value {
                     ScalarValue::Utf8(Some(v))
                     | ScalarValue::Utf8View(Some(v))
-                    | ScalarValue::LargeUtf8(Some(v)) => pv == v,
-
-                    ScalarValue::Dictionary(_, inner) => check_scalar(pv, inner),
-                    // FIXME: is this a good enough default or should we sync this with
-                    //  expr_applicable_for_cols and bail out with None
-                    _ => value.to_string() == pv,
+                    | ScalarValue::LargeUtf8(Some(v)) => v.as_str().into(),
+                    ScalarValue::Dictionary(_, inner) => partition_literal(inner),
+                    _ => value.to_string().into(),
                 }
             }
 
-            for i in 0..partition_values.len() {
-                if partition_values.is_null(i) {
-                    contains.push(false);
-                } else {
-                    contains.push(
-                        value
-                            .iter()
-                            .any(|scalar| check_scalar(partition_values.value(i), scalar)),
-                    );
-                }
+            if let Ok(single) = value.iter().exactly_one() {
+                let literal = partition_literal(single);
+                return Some(BooleanArray::from_iter(
+                    partition_values
+                        .iter()
+                        .map(|pv| pv == Some(literal.as_ref())),
+                ));
             }
 
-            Some(BooleanArray::from(contains))
+            let literals: HashSet<_> = value.iter().map(partition_literal).collect();
+            Some(BooleanArray::from_iter(
+                partition_values
+                    .iter()
+                    .map(|pv| pv.is_some_and(|s| literals.contains(s))),
+            ))
         }
     }
 }
