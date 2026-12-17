@@ -532,6 +532,38 @@ mod df_tests {
     }
 
     #[tokio::test]
+    async fn contained_matches_string_partitions() -> crate::DeltaResult<()> {
+        use crate::test_utils::TestTables;
+        use ::datafusion::common::{Column, ScalarValue};
+        use ::datafusion::physical_optimizer::pruning::PruningStatistics;
+        use arrow_array::BooleanArray;
+        use std::collections::HashSet;
+
+        let table = TestTables::Delta0_8_0SpecialPartitioned
+            .table_builder()?
+            .load()
+            .await?;
+        let log = table.snapshot()?.log_data();
+        let column = Column::from_name("x");
+        let mut literals = HashSet::from([ScalarValue::Utf8View(Some("A/A".into()))]);
+        let expected = BooleanArray::from_iter(
+            log.iter()
+                .map(|file| file.partition_values_map()["x"].as_deref() == Some("A/A")),
+        );
+        assert_eq!(log.contained(&column, &literals), Some(expected.clone()));
+
+        literals.insert(ScalarValue::Utf8(Some("absent".into())));
+        assert_eq!(log.contained(&column, &literals), Some(expected));
+
+        literals.insert(ScalarValue::LargeUtf8(Some("B B".into())));
+        assert_eq!(
+            log.contained(&column, &literals),
+            Some(BooleanArray::from(vec![true, true]))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn prune_is_null_on_partition_column() {
         let files = files_kept("delta-2.2.0-partitioned-types", col("c1").is_null()).await;
         assert!(files.is_empty());
