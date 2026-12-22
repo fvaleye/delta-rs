@@ -107,7 +107,12 @@ def test_cleanup_metadata_log_cleanup_hook(tmp_path: pathlib.Path, sample_table:
     delta_table = setup_cleanup_metadata(tmp_path, sample_table)
     delta_table.create_checkpoint()
 
-    write_deltalake(delta_table, sample_table, mode="append")
+    write_deltalake(
+        delta_table,
+        sample_table,
+        mode="append",
+        post_commithook_properties=PostCommitHookProperties(cleanup_expired_logs=True),
+    )
 
     tmp_table_path = tmp_path / "path" / "to" / "table"
     first_failed_log_path = (

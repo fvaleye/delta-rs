@@ -643,6 +643,8 @@ impl CommitProperties {
     }
 
     /// Specify if it should clean up the logs when the logRetentionDuration interval is met
+    ///
+    /// If `None`, the config setting is used and the cleanup only runs when a checkpoint is due.
     pub fn with_cleanup_expired_logs(mut self, cleanup_expired_logs: Option<bool>) -> Self {
         self.cleanup_expired_logs = cleanup_expired_logs;
         self
@@ -1176,13 +1178,16 @@ impl PostCommit {
             }
 
             let mut state = DeltaTableState { snapshot };
+            let checkpoint_due =
+                (self.version + 1).is_multiple_of(state.config().checkpoint_interval().get());
 
             let cleanup_logs = if self.log_store.is_catalog_managed() {
                 false
             } else if let Some(cleanup_logs) = self.cleanup_expired_logs {
                 cleanup_logs
             } else {
-                state.table_config().enable_expired_log_cleanup()
+                // Cleanup lists the whole log, so by default it only runs when a checkpoint is due.
+                checkpoint_due && state.table_config().enable_expired_log_cleanup()
             };
 
             let mut new_checkpoint_created = false;
@@ -1191,8 +1196,7 @@ impl PostCommit {
             // Catalog-managed tables always publish so the catalog's unbackfilled count stays low.
             if self.create_checkpoint || cleanup_logs || self.log_store.is_catalog_managed() {
                 let version = self.version;
-                let create_checkpoint = self.create_checkpoint;
-                let checkpoint_interval = state.config().checkpoint_interval().get();
+                let create_checkpoint = self.create_checkpoint && checkpoint_due;
                 let cutoff_timestamp = Utc::now().timestamp_millis()
                     - state.table_config().log_retention_duration().as_millis() as i64;
 
@@ -1201,11 +1205,8 @@ impl PostCommit {
                 // isolated write set that is published on success and discarded on error.
                 let maintenance = with_operation(&self.log_store, |log_store| async move {
                     log_store.publish_logs(version).await?;
-                    let mut checkpoint_created = false;
                     if create_checkpoint {
-                        checkpoint_created =
-                            maybe_create_checkpoint(checkpoint_interval, version, &log_store)
-                                .await?;
+                        create_checkpoint_for(version, log_store.as_ref()).await?;
                     }
                     let mut files_cleaned_up: u64 = 0;
                     if cleanup_logs {
@@ -1213,13 +1214,13 @@ impl PostCommit {
                             cleanup_expired_logs_for(version, log_store.as_ref(), cutoff_timestamp)
                                 .await? as u64;
                     }
-                    Ok((checkpoint_created, files_cleaned_up))
+                    Ok(files_cleaned_up)
                 })
                 .await;
 
                 match maintenance {
-                    Ok((checkpoint_created, files_cleaned_up)) => {
-                        new_checkpoint_created = checkpoint_created;
+                    Ok(files_cleaned_up) => {
+                        new_checkpoint_created = create_checkpoint;
                         num_log_files_cleaned_up = files_cleaned_up;
                     }
                     Err(err) => {
@@ -1251,20 +1252,6 @@ impl PostCommit {
                 },
             ))
         }
-    }
-}
-
-/// Create a checkpoint for `version` when the table's checkpoint interval says so.
-async fn maybe_create_checkpoint(
-    checkpoint_interval: u64,
-    version: Version,
-    log_store: &LogStoreRef,
-) -> DeltaResult<bool> {
-    if (version + 1).is_multiple_of(checkpoint_interval) {
-        create_checkpoint_for(version, log_store.as_ref()).await?;
-        Ok(true)
-    } else {
-        Ok(false)
     }
 }
 
@@ -1330,11 +1317,13 @@ mod tests {
     use crate::kernel::IsolationLevel;
     use crate::logstore::{LogStore, StorageConfig, default_logstore::DefaultLogStore};
     use crate::protocol::SaveMode;
+    use crate::table::config::TableProperty;
     #[cfg(feature = "datafusion")]
     use crate::test_utils::lost_response_store::LostResponseStore;
     #[cfg(feature = "datafusion")]
     use crate::writer::test_utils::get_record_batch;
     use object_store::{PutPayload, memory::InMemory};
+    use rstest::rstest;
     use serde_json::json;
     use url::Url;
 
@@ -1883,6 +1872,46 @@ mod tests {
             std::fs::read_to_string(dir.path().join("_delta_log/00000000000000000003.json"))
                 .unwrap();
         assert!(committed.contains("txnId"), "{committed}");
+    }
+
+    #[rstest]
+    #[case::when_checkpoint_is_due(None, [0, 0, 1])]
+    #[case::after_every_commit_on_request(Some(true), [0, 1, 0])]
+    #[tokio::test]
+    async fn test_post_commit_cleans_up_expired_logs(
+        #[case] cleanup_expired_logs: Option<bool>,
+        #[case] expected: [u64; 3],
+    ) -> DeltaResult<()> {
+        let table = crate::DeltaTable::new_in_memory()
+            .create()
+            .with_columns(crate::test_utils::TestSchemas::simple().fields().cloned())
+            .with_configuration_property(TableProperty::CheckpointInterval, Some("4"))
+            .with_configuration_property(
+                TableProperty::LogRetentionDuration,
+                Some("interval 0 minutes"),
+            )
+            .await?;
+        let log_store = table.log_store();
+        let mut state = table.snapshot()?.clone();
+
+        let mut cleaned_up = Vec::new();
+        for version in 1..=3 {
+            let properties = CommitProperties::default()
+                .with_create_checkpoint(false)
+                .with_cleanup_expired_logs(cleanup_expired_logs);
+            let commit = CommitBuilder::from(properties)
+                .build(Some(&state), log_store.clone(), append())
+                .await?;
+            cleaned_up.push(commit.metrics.num_log_files_cleaned_up);
+            state = commit.snapshot();
+            if version == 1 {
+                // From now on, the commit of version 0 can be deleted.
+                create_checkpoint_for(version, log_store.as_ref()).await?;
+            }
+        }
+
+        assert_eq!(cleaned_up, expected);
+        Ok(())
     }
 
     #[test]
