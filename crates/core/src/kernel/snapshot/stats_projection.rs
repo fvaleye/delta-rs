@@ -144,7 +144,6 @@ impl StatsProjection {
     /// temporary scan.
     pub(crate) fn for_scan_inputs(
         snapshot: &KernelSnapshot,
-        schema: Option<&KernelSchemaRef>,
         predicate: Option<&PredicateRef>,
     ) -> DeltaResult<Self> {
         let Some(predicate) = predicate else {
@@ -156,14 +155,8 @@ impl StatsProjection {
             return Ok(Self::NumRecordsOnly);
         };
 
-        let snapshot_schema;
-        let logical_schema = match schema {
-            Some(schema) => schema.as_ref(),
-            None => {
-                snapshot_schema = snapshot.schema();
-                snapshot_schema.as_ref()
-            }
-        };
+        // A predicate can reference columns outside the scan projection.
+        let logical_schema = snapshot.schema();
         let stats_schema = snapshot.table_configuration().stats_schema()?;
         let column_mapping_mode = snapshot.table_configuration().column_mapping_mode();
         let requested_columns = predicate
@@ -176,7 +169,7 @@ impl StatsProjection {
             .iter()
             .filter_map(|column| {
                 let physical =
-                    physicalize_column_path(logical_schema, column, column_mapping_mode)?;
+                    physicalize_column_path(&logical_schema, column, column_mapping_mode)?;
                 stats_schema_contains_data_column(stats_schema.as_ref(), &physical)
                     .then_some(physical)
             })
@@ -194,7 +187,7 @@ impl StatsProjection {
             let filtered_columns = requested_columns
                 .iter()
                 .filter_map(|column| {
-                    physicalize_column_path(logical_schema, column, column_mapping_mode)
+                    physicalize_column_path(&logical_schema, column, column_mapping_mode)
                 })
                 .filter(|column| !columns.contains(column))
                 .collect::<BTreeSet<_>>();
@@ -393,6 +386,28 @@ fn physicalize_column_path(
     }
 
     Some(ColumnName::new(physical_path))
+}
+
+pub(super) fn logicalize_column_path(
+    schema: &StructType,
+    column: &ColumnName,
+    column_mapping_mode: ColumnMappingMode,
+) -> Option<ColumnName> {
+    let mut current = Some(schema);
+    column
+        .path()
+        .iter()
+        .map(|segment| {
+            let field = current?
+                .fields()
+                .find(|field| field.physical_name(column_mapping_mode) == segment)?;
+            current = match field.data_type() {
+                DataType::Struct(inner) => Some(inner),
+                _ => None,
+            };
+            Some(field.name())
+        })
+        .collect()
 }
 
 fn stats_schema_contains_data_column(stats_schema: &StructType, column: &ColumnName) -> bool {
@@ -732,7 +747,7 @@ mod tests {
         snapshot: &Snapshot,
         predicate: Option<&PredicateRef>,
     ) -> DeltaResult<StatsProjection> {
-        StatsProjection::for_scan_inputs(snapshot.inner.as_ref(), None, predicate)
+        StatsProjection::for_scan_inputs(snapshot.inner.as_ref(), predicate)
     }
 
     #[test]

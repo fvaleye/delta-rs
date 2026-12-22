@@ -754,7 +754,7 @@ impl Snapshot {
 
         let stats_projection = match stats_mode {
             FileStatsMode::PreserveRaw => {
-                StatsProjection::for_scan_inputs(self.inner.as_ref(), None, predicate)?
+                StatsProjection::for_scan_inputs(self.inner.as_ref(), predicate)?
             }
             FileStatsMode::FullPreserveRaw => StatsProjection::full(),
         };

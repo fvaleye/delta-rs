@@ -12,7 +12,9 @@ use url::Url;
 
 #[cfg(feature = "datafusion")]
 use super::MaterializedFiles;
-use super::stats_projection::{FileStatsMaterialization, StatsProjection, StatsSourcePolicy};
+use super::stats_projection::{
+    FileStatsMaterialization, StatsProjection, StatsSourcePolicy, logicalize_column_path,
+};
 use crate::kernel::{ReceiverStreamBuilder, scan_row_in_eval_for_schema};
 use crate::{DeltaResult, DeltaTableError};
 
@@ -113,7 +115,6 @@ impl ScanBuilder {
             Some(stats_materialization) => stats_materialization,
             None => FileStatsMaterialization::query(StatsProjection::for_scan_inputs(
                 snapshot.as_ref(),
-                schema.as_ref(),
                 predicate.as_ref(),
             )?),
         };
@@ -139,12 +140,12 @@ fn build_kernel_scan(
     predicate: Option<PredicateRef>,
     stats_materialization: Option<&FileStatsMaterialization>,
 ) -> DeltaResult<KernelScan> {
-    let mut builder = KernelScanBuilder::new(snapshot)
+    let mut builder = KernelScanBuilder::new(snapshot.clone())
         .with_schema_opt(schema)
         .with_predicate(predicate);
 
     if let Some(stats_materialization) = stats_materialization {
-        builder = with_kernel_stats_output(builder, stats_materialization);
+        builder = with_kernel_stats_output(builder, &snapshot, stats_materialization);
     }
 
     Ok(builder.build()?)
@@ -152,20 +153,31 @@ fn build_kernel_scan(
 
 fn with_kernel_stats_output(
     builder: KernelScanBuilder,
+    snapshot: &KernelSnapshot,
     materialization: &FileStatsMaterialization,
 ) -> KernelScanBuilder {
     let stats_opts = match materialization.stats_source_policy() {
         StatsSourcePolicy::None => delta_kernel::scan::StatsOptions::none(),
         StatsSourcePolicy::ParsedWithJsonFallback => match materialization.stats_projection() {
             StatsProjection::None => delta_kernel::scan::StatsOptions::json_only(),
-            StatsProjection::Full | StatsProjection::PredicateColumns(_) => {
+            StatsProjection::Full | StatsProjection::PredicateColumns(_)
+                if materialization.preserves_raw_stats() =>
+            {
                 // Cached replay requires JSON stats in Kernel's base scan schema.
-                if materialization.preserves_raw_stats() {
-                    delta_kernel::scan::StatsOptions::all()
-                } else {
-                    // TODO: Pass selected columns to `StatsOptions::struct_columns`.
-                    delta_kernel::scan::StatsOptions::all_struct()
-                }
+                delta_kernel::scan::StatsOptions::all()
+            }
+            StatsProjection::Full => delta_kernel::scan::StatsOptions::all_struct(),
+            StatsProjection::PredicateColumns(columns) => {
+                // Kernel looks up the requested columns by logical name.
+                let schema = snapshot.schema();
+                let column_mapping_mode = snapshot.table_configuration().column_mapping_mode();
+                let columns = columns
+                    .iter()
+                    .filter_map(|column| {
+                        logicalize_column_path(&schema, column, column_mapping_mode)
+                    })
+                    .collect();
+                delta_kernel::scan::StatsOptions::struct_columns(columns)
             }
             StatsProjection::NumRecordsOnly => delta_kernel::scan::StatsOptions::json_only(),
         },
@@ -176,9 +188,10 @@ fn with_kernel_stats_output(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::StructArray;
     use delta_kernel::expressions::{ColumnName, Scalar};
     use delta_kernel::schema::{DataType, StructField, StructType};
-    use delta_kernel::{Expression, PredicateRef};
+    use delta_kernel::{Expression, Predicate, PredicateRef};
     use futures::TryStreamExt;
 
     use super::super::stats_projection::{
@@ -186,8 +199,9 @@ mod tests {
     };
     use super::*;
     use crate::kernel::Action;
+    use crate::kernel::arrow::extract::extract_and_cast_opt;
     use crate::test_utils::make_test_add;
-    use crate::{DeltaTable, kernel::snapshot::Snapshot};
+    use crate::{DeltaTable, TableProperty, kernel::snapshot::Snapshot};
 
     async fn synthetic_snapshot() -> DeltaResult<super::super::Snapshot> {
         let nested = StructType::try_new([
@@ -351,6 +365,55 @@ mod tests {
 
         assert_eq!(paths, ["part=a/part-a.parquet", "part=b/part-b.parquet"]);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_metadata_only_has_stats_of_predicate_columns() -> DeltaResult<()> {
+        let nested = StructType::try_new([
+            StructField::nullable("leaf", DataType::INTEGER),
+            StructField::nullable("other_leaf", DataType::INTEGER),
+        ])?;
+        let value = StructField::nullable("value", DataType::INTEGER);
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns([
+                StructField::nullable("nested", DataType::Struct(Box::new(nested))),
+                value.clone(),
+                StructField::nullable("unindexed", DataType::INTEGER),
+            ])
+            .with_configuration_property(TableProperty::DataSkippingNumIndexedCols, Some("3"))
+            .with_actions([Action::Add(make_test_add("part.parquet", &[], 0))])
+            .await?;
+        let log_store = table.log_store();
+        let snapshot = Snapshot::try_new(log_store.as_ref(), None).await?;
+        let predicate: PredicateRef = Arc::new(Predicate::and(
+            Expression::column(["NESTED", "LEAF"]).gt(Scalar::Integer(0)),
+            Expression::column(["unindexed"]).gt(Scalar::Integer(0)),
+        ));
+        let scan = snapshot
+            .scan_builder()
+            .with_schema(Arc::new(StructType::try_new([value])?))
+            .with_predicate(predicate)
+            .build()?;
+
+        let mut metadata = scan.scan_metadata(log_store.engine());
+        let (files, _) = metadata
+            .try_next()
+            .await?
+            .expect("the table has a file")
+            .scan_files
+            .into_parts();
+        let files: RecordBatch = ArrowEngineData::try_from_engine_data(files)?.into();
+
+        for (path, columns) in [
+            ("stats_parsed.minValues", ["nested"]),
+            ("stats_parsed.minValues.nested", ["leaf"]),
+        ] {
+            let min_values = extract_and_cast_opt::<StructArray>(&files, path)
+                .expect("minimum values are parsed");
+            assert_eq!(min_values.column_names(), columns);
+        }
         Ok(())
     }
 
