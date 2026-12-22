@@ -2647,6 +2647,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_limit_with_deletion_vector() -> TestResult {
+        // One file has 6 rows, of which its deletion vector removes 3. The other has 2 rows.
+        // In the last case, the limit is covered but the file with the deletion vector stays.
+        for (dv_file_first, limit, files) in [(true, 3, 1), (true, 4, 2), (false, 1, 2)] {
+            let fixture = physical_dv_fixture()?;
+            if !dv_file_first {
+                let commit = fixture.path().join("_delta_log/00000000000000000000.json");
+                let actions = std::fs::read_to_string(&commit)?;
+                let reversed: Vec<_> = actions.lines().rev().collect();
+                std::fs::write(&commit, reversed.join("\n"))?;
+            }
+            let table =
+                crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+            let session = create_session().into_inner();
+            let provider = table.table_provider().await?;
+
+            let plan = provider
+                .scan(&session.state(), None, &[], Some(limit))
+                .await?;
+            let metrics = plan.metrics().unwrap();
+            let batches = collect(plan, session.task_ctx()).await?;
+
+            let files_scanned = metrics.sum_by_name("count_files_scanned").unwrap();
+            assert_eq!(files_scanned.as_usize(), files);
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert!(rows >= limit);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_physical_dv_scan_preserves_live_rows_and_merge_ordinals() -> TestResult {
         use futures::StreamExt;
 

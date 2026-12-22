@@ -147,6 +147,7 @@ pub(super) async fn execution_plan(
         config.clone(),
         stream,
         file_selection,
+        limit,
     )
     .await?;
 
@@ -235,7 +236,7 @@ pub(super) async fn replay_deletion_vectors(
     );
     while stream.try_next().await?.is_some() {}
 
-    let dv_stream = stream.dv_stream.build();
+    let dv_stream = stream.into_dv_stream().build();
     // A DV task must return a keep mask.
     let dvs: DashMap<_, _> = dv_stream
         .and_then(|(url, dv, num_records, cardinality)| {
@@ -361,6 +362,7 @@ async fn replay_files(
     scan_config: DeltaScanConfig,
     stream: ScanMetadataStream,
     file_selection: Option<&ResolvedFileSelection>,
+    limit: Option<usize>,
 ) -> Result<ReplayedScanFiles> {
     let mut stream = ScanFileStream::new(
         engine,
@@ -370,8 +372,20 @@ async fn replay_files(
         stream,
     );
     let mut files = Vec::new();
-    while let Some(file) = stream.try_next().await? {
-        files.extend(file);
+    // DataFusion passes a limit only if every filter is `Exact`, so all live rows count towards it.
+    let mut rows_needed = limit;
+    while rows_needed != Some(0)
+        && let Some(batch) = stream.try_next().await?
+    {
+        for file in batch {
+            // The deletion vectors of this batch are already loading, and each one needs its file.
+            if rows_needed != Some(0) || file.deleted_rows.is_some() {
+                let num_rows = file.stats.num_rows.get_value().copied().unwrap_or(0);
+                let live_rows = num_rows.saturating_sub(file.deleted_rows.unwrap_or(0) as usize);
+                rows_needed = rows_needed.map(|rows| rows.saturating_sub(live_rows));
+                files.push(file);
+            }
+        }
     }
 
     let mut public_file_ids = PublicFileIdMap::default();
@@ -394,7 +408,7 @@ async fn replay_files(
         })
         .collect();
 
-    let dv_stream = stream.dv_stream.build();
+    let dv_stream = stream.into_dv_stream().build();
     let dvs_by_url: HashMap<_, _> = dv_stream
         .try_filter_map(|(url, dv, num_records, cardinality)| {
             ready(match dv {
@@ -413,7 +427,7 @@ async fn replay_files(
     let metrics = ExecutionPlanMetricsSet::new();
     // A gauge, because a runtime filter can skip planned files.
     let files_scanned = MetricBuilder::new(&metrics).global_gauge("count_files_scanned");
-    files_scanned.add(stream.metrics.num_scanned);
+    files_scanned.add(files.len());
 
     Ok(ReplayedScanFiles {
         files,
@@ -1581,6 +1595,7 @@ mod tests {
             transform: None,
             stats: Statistics::new_unknown(&Schema::empty()),
             num_records: None,
+            deleted_rows: None,
             partitions: None,
         }
     }
