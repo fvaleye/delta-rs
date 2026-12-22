@@ -82,9 +82,9 @@ use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, ge
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::delta_datafusion::utils::coerce_predicate_literals;
 use crate::delta_datafusion::{
-    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanNext, SessionFallbackPolicy,
-    SessionResolveContext, create_session, normalize_path_as_file_id, resolve_file_column_name,
-    resolve_session_state, update_datafusion_session,
+    DataFusionMixins, DeltaColumn, DeltaScanExec, DeltaScanMetaExec, DeltaScanNext,
+    SessionFallbackPolicy, SessionResolveContext, create_session, normalize_path_as_file_id,
+    resolve_file_column_name, resolve_session_state, update_datafusion_session,
 };
 use crate::delta_datafusion::{Expression, into_expr, maybe_into_expr};
 use crate::kernel::schema::cast::{merge_arrow_field, merge_arrow_schema};
@@ -1034,6 +1034,9 @@ async fn execute(
     // duplicate match of a target row would otherwise be copied out again
     let needs_duplicate_match_validation =
         !match_operations.is_empty() || !not_match_source_operations.is_empty();
+    // Without these clauses no target row changes, so the merge only needs the join columns of
+    // the target, to find the source rows without a match.
+    let insert_only = !needs_duplicate_match_validation;
 
     let target_provider = {
         let mut builder = DeltaScanNext::builder()
@@ -1071,9 +1074,10 @@ async fn execute(
     let source = DataFrame::new(state.clone(), source);
     let source = source.with_column(SOURCE_COLUMN, lit(true))?;
 
-    // Not match operations imply a full scan of the target table is required
-    let enable_pushdown =
-        not_match_source_operations.is_empty() && not_match_target_operations.is_empty();
+    // Not match operations imply a full scan of the target table is required, unless the merge
+    // only inserts
+    let enable_pushdown = insert_only
+        || (not_match_source_operations.is_empty() && not_match_target_operations.is_empty());
     let target = LogicalPlan::Extension(Extension {
         node: Arc::new(MetricObserver {
             id: TARGET_COUNT_ID.into(),
@@ -1293,7 +1297,12 @@ async fn execute(
 
     let case = CaseBuilder::new(None, when_expr, then_expr, None).end()?;
 
-    let projection = join.with_column(OPERATION_COLUMN, case)?;
+    let mut projection = join.with_column(OPERATION_COLUMN, case)?;
+    if insert_only {
+        // Without this filter, the merge barrier buffers every target row. A left join cannot
+        // replace it: it would push conditions on the target into its scan, which can ignore them.
+        projection = projection.filter(col(TARGET_COLUMN).is_null())?;
+    }
 
     let mut new_columns = vec![];
     let mut merge_value_column_names = Vec::new();
@@ -1327,7 +1336,6 @@ async fn execute(
             }),
             None => TableReference::none(),
         };
-        let mut null_target_column = None;
 
         let name = delta_field.name();
         let is_generated = generated_column_names.contains(name);
@@ -1361,23 +1369,17 @@ async fn execute(
             }
             false
         } else {
-            null_target_column = Some(cast_expr(
-                lit(ScalarValue::Null).alias(name),
-                cast_type.clone(),
-                safe_cast,
-            ));
             true
         };
+        // A column the merge adds has no target value, and an insert-only merge keeps no target row
+        let null_target_column = (is_added_column || insert_only)
+            .then(|| cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast));
 
         for (idx, (operations, operation_type, _)) in ops.iter().enumerate() {
-            // A column the merge adds has no target value: it is null in each row that a clause
-            // does not assign it in
             let unassigned = || {
-                if is_added_column {
-                    cast_expr(lit(ScalarValue::Null), cast_type.clone(), safe_cast)
-                } else {
-                    col(column.clone())
-                }
+                null_target_column
+                    .clone()
+                    .unwrap_or_else(|| col(column.clone()))
             };
             // An insert has no target row, and a column that the merge adds has no target value.
             // A struct field that the clause does not set is then NULL.
@@ -1757,6 +1759,7 @@ async fn execute(
 
     // Prefer target-branch scan metrics.
     let scan_count = find_node::<DeltaScanExec>(&target_count)
+        .or_else(|| find_node::<DeltaScanMetaExec>(&target_count))
         .or_else(|| find_node::<DeltaScanExec>(&write))
         .ok_or_else(err)?;
 
@@ -7254,6 +7257,66 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
+    }
+
+    #[rstest]
+    // The footer and the join column of both files.
+    #[case::data_column("target.id = source.id", false, 1, 4)]
+    // Only the log.
+    #[case::partition_column("target.modified = source.modified", false, 2, 0)]
+    // The footer of the only file with a partition of the source.
+    #[case::streamed_partition_column("target.modified = source.modified", true, 2, 1)]
+    #[tokio::test]
+    async fn test_merge_insert_only_reads_join_columns(
+        #[case] condition: &str,
+        #[case] streaming: bool,
+        #[case] inserted_rows: usize,
+        #[case] ranges_read: usize,
+    ) {
+        use crate::test_utils::object_store::{
+            RecordedObjectStoreOperation::GetRanges, drain_recorded_object_store_operations,
+            recording_log_store,
+        };
+
+        // The change feed also uses the target columns, for the preimage of updates.
+        let table = DeltaTable::new_in_memory()
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_partition_columns(["modified"])
+            .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+            .await
+            .unwrap();
+        let schema = get_arrow_schema(&None);
+        let table = write_data(table, &schema).await;
+        let (log_store, mut operations) = recording_log_store(table.log_store());
+        let mut table = DeltaTable::new(log_store);
+        table.load().await.unwrap();
+
+        let (_, metrics) = table
+            .merge(merge_source(schema), condition)
+            .with_source_alias("source")
+            .with_target_alias("target")
+            .with_streaming(streaming)
+            .when_not_matched_insert(|insert| {
+                insert
+                    .set("id", col("source.id"))
+                    .set("value", col("source.value"))
+                    .set("modified", col("source.modified"))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.num_target_rows_inserted, inserted_rows);
+        let ranges: usize = drain_recorded_object_store_operations(&mut operations)
+            .await
+            .iter()
+            .filter_map(|operation| match operation {
+                GetRanges(_, ranges) => Some(ranges.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(ranges, ranges_read);
     }
 
     #[tokio::test]
