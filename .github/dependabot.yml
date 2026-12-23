@@ -12,3 +12,5 @@ updates:
       - dependency-name: "arrow*"
       - dependency-name: "datafusion*"
       - dependency-name: "parquet"
+      # 0.24 requires Rust 1.100
+      - dependency-name: "typed-builder"
