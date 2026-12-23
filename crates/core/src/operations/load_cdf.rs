@@ -762,7 +762,9 @@ pub(crate) mod tests {
 
     use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
     use crate::test_utils::TestSchemas;
-    use crate::writer::test_utils::TestResult;
+    use crate::writer::test_utils::{
+        TestResult, get_delta_schema, get_record_batch, setup_table_with_configuration,
+    };
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
@@ -1676,8 +1678,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cdf_rejects_reads_starting_before_it_was_enabled() -> TestResult {
-        use crate::writer::test_utils::{get_delta_schema, get_record_batch};
-
         let table = DeltaTable::new_in_memory()
             .create()
             .with_columns(get_delta_schema().fields().cloned())
@@ -1700,6 +1700,64 @@ pub(crate) mod tests {
         assert!(matches!(
             result,
             Err(DeltaTableError::ChangeDataNotEnabled { version: 1 })
+        ));
+        Ok(())
+    }
+
+    /// Create a table with change data feed set to `from`, change it to `to`, then append a
+    /// batch. The returned timestamp falls between the last two commits.
+    async fn append_after_changing_cdf(
+        from: Option<&str>,
+        to: &str,
+    ) -> DeltaResult<(DeltaTable, DateTime<Utc>)> {
+        let table = setup_table_with_configuration(TableProperty::EnableChangeDataFeed, from)
+            .await
+            .set_tbl_properties()
+            .with_properties(HashMap::from([(
+                TableProperty::EnableChangeDataFeed.as_ref().to_string(),
+                to.to_string(),
+            )]))
+            .await?;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let after_change = Utc::now();
+        let table = table.write([get_record_batch(None, false)]).await?;
+        Ok((table, after_change))
+    }
+
+    #[tokio::test]
+    async fn cdf_reads_from_a_timestamp_after_it_was_enabled() -> TestResult {
+        let ctx = SessionContext::new();
+        let (table, after_enabled) = append_after_changing_cdf(None, "true").await?;
+
+        let plan = table
+            .scan_cdf()
+            .with_starting_version(0)
+            .with_starting_timestamp(after_enabled)
+            .build(&ctx.state(), None)
+            .await?;
+
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            get_record_batch(None, false).num_rows()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cdf_rejects_a_timestamp_after_it_was_disabled() -> TestResult {
+        let (table, after_disabled) = append_after_changing_cdf(Some("true"), "false").await?;
+
+        let result = table
+            .scan_cdf()
+            .with_starting_version(0)
+            .with_starting_timestamp(after_disabled)
+            .build(&SessionContext::new().state(), None)
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(DeltaTableError::ChangeDataNotRecorded { version: 2, .. })
         ));
         Ok(())
     }
