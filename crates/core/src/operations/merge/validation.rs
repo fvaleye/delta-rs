@@ -3,8 +3,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use arrow::array::{Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, UInt64Array};
-use arrow::compute::{filter_record_batch, take};
+use arrow::array::{Array, BooleanArray, Int32Array, RecordBatch, UInt64Array};
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::SchemaRef;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DataFusionResult};
@@ -167,8 +167,8 @@ struct MergeValidationStream {
     file_paths: Vec<String>,
     /// Match state of the target rows, by file id
     target_row_state: Vec<FileMatches>,
-    buffered_noops: HashMap<(usize, u64), RecordBatch>,
-    buffered_noop_order: Vec<(usize, u64)>,
+    /// One batch of buffered matches per input batch, with the file id and ordinal of each row
+    buffered_noops: Vec<(RecordBatch, Vec<(usize, u64)>)>,
     pending_output: VecDeque<RecordBatch>,
 }
 
@@ -187,8 +187,7 @@ impl MergeValidationStream {
             file_id_by_path: HashMap::new(),
             file_paths: Vec::new(),
             target_row_state: Vec::new(),
-            buffered_noops: HashMap::new(),
-            buffered_noop_order: Vec::new(),
+            buffered_noops: Vec::new(),
             pending_output: VecDeque::new(),
         }
     }
@@ -252,6 +251,8 @@ impl MergeValidationStream {
             })?;
 
         let mut keep_mask = vec![true; batch.num_rows()];
+        let mut noop_mask = vec![false; batch.num_rows()];
+        let mut noop_rows = Vec::new();
 
         #[allow(clippy::needless_range_loop)]
         for row in 0..batch.num_rows() {
@@ -276,7 +277,6 @@ impl MergeValidationStream {
 
             keep_mask[row] = false;
             let ordinal = row_ordinal_array.value(row);
-            let key = (file_id, ordinal);
 
             let matches = &mut self.target_row_state[file_id];
 
@@ -312,15 +312,18 @@ impl MergeValidationStream {
                     && !matches.unconditional_delete.contains(ordinal)
                     && matches.buffered_noop.insert(ordinal)
                 {
-                    self.buffered_noops.insert(key, take_row(batch, row)?);
-                    self.buffered_noop_order.push(key);
+                    noop_mask[row] = true;
+                    noop_rows.push((file_id, ordinal));
                 }
             } else if is_first_winner {
-                if matches.buffered_noop.remove(ordinal) {
-                    self.buffered_noops.remove(&key);
-                }
+                matches.buffered_noop.remove(ordinal);
                 keep_mask[row] = true;
             }
+        }
+
+        if !noop_rows.is_empty() {
+            let noops = filter_record_batch(batch, &BooleanArray::from(noop_mask))?;
+            self.buffered_noops.push((noops, noop_rows));
         }
 
         if keep_mask.iter().all(|keep| *keep) {
@@ -335,13 +338,22 @@ impl MergeValidationStream {
         }
     }
 
-    fn queue_buffered_noops(&mut self) {
-        // A buffered match is removed when another match of its target row is passed on.
-        for key in self.buffered_noop_order.drain(..) {
-            if let Some(batch) = self.buffered_noops.remove(&key) {
+    fn queue_buffered_noops(&mut self) -> DataFusionResult<()> {
+        for (batch, rows) in self.buffered_noops.drain(..) {
+            // A buffered match is dropped when another match of its target row is passed on.
+            let keep_mask: Vec<bool> = rows
+                .into_iter()
+                .map(|(file_id, ordinal)| {
+                    let matches = &self.target_row_state[file_id];
+                    matches.buffered_noop.contains(ordinal)
+                })
+                .collect();
+            let batch = filter_record_batch(&batch, &BooleanArray::from(keep_mask))?;
+            if batch.num_rows() > 0 {
                 self.pending_output.push_back(batch);
             }
         }
+        Ok(())
     }
 }
 
@@ -349,17 +361,6 @@ fn is_candidate_match(cardinality_class: i32) -> bool {
     cardinality_class == MatchParticipationClass::MatchedNoop as i32
         || cardinality_class == MatchParticipationClass::MatchedUnconditionalDelete as i32
         || cardinality_class == MatchParticipationClass::MatchedAction as i32
-}
-
-fn take_row(batch: &RecordBatch, row: usize) -> DataFusionResult<RecordBatch> {
-    let indices = UInt64Array::from(vec![row as u64]);
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| Ok(take(column.as_ref(), &indices, None)?))
-        .collect::<DataFusionResult<Vec<ArrayRef>>>()?;
-
-    Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
 impl Stream for MergeValidationStream {
@@ -379,7 +380,7 @@ impl Stream for MergeValidationStream {
                 },
                 Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err))),
                 Poll::Ready(None) => {
-                    self.queue_buffered_noops();
+                    self.queue_buffered_noops()?;
                     if let Some(batch) = self.pending_output.pop_front() {
                         return Poll::Ready(Some(Ok(batch)));
                     }
@@ -799,5 +800,34 @@ mod tests {
         assert!(rows.contains(&(7, MatchParticipationClass::MatchedAction as i32)));
         assert!(rows.contains(&(8, MatchParticipationClass::Ignore as i32)));
         assert!(rows.contains(&(9, MatchParticipationClass::MatchedNoop as i32)));
+    }
+
+    #[tokio::test]
+    async fn test_matched_noop_rows_stay_in_one_batch() {
+        let earlier = batch(
+            vec![5, 6],
+            vec![
+                MatchParticipationClass::MatchedUnconditionalDelete as i32,
+                MatchParticipationClass::MatchedAction as i32,
+            ],
+        );
+        let noops = batch_with_files(
+            vec![
+                "a.parquet",
+                "a.parquet",
+                "a.parquet",
+                "a.parquet",
+                "b.parquet",
+            ],
+            vec![5, 6, 7, 8, 7],
+            vec![MatchParticipationClass::MatchedNoop as i32; 5],
+        );
+        let later = batch(vec![7], vec![MatchParticipationClass::MatchedAction as i32]);
+
+        let output = collect_validated(vec![earlier.clone(), noops.clone(), later.clone()])
+            .await
+            .expect("validation passes");
+
+        assert_eq!(output, vec![earlier, later, noops.slice(3, 2)]);
     }
 }
