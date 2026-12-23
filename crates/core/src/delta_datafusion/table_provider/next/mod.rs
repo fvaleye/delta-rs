@@ -2896,6 +2896,30 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::file_under_another_symlink("other_link", "part-000.parquet")]
+    #[case::missing_file_under_the_real_root("real", "missing.parquet")]
+    fn test_normalize_path_as_file_id_accepts_symlink_equivalent_file_urls(
+        #[case] file_root: &str,
+        #[case] file_name: &str,
+    ) -> TestResult {
+        let tmp_dir = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(tmp_dir.path())?;
+        std::fs::create_dir(base.join("real"))?;
+        std::fs::write(base.join("real/part-000.parquet"), b"")?;
+        for link in ["link", "other_link"] {
+            std::os::unix::fs::symlink(base.join("real"), base.join(link))?;
+        }
+
+        let table_root = Url::from_directory_path(base.join("link")).unwrap();
+        let file_url = Url::from_file_path(base.join(file_root).join(file_name)).unwrap();
+        let file_id = normalize_path_as_file_id(file_url.as_str(), &table_root, "file path")?;
+
+        assert_eq!(file_id, table_root.join(file_name)?.to_string());
+        Ok(())
+    }
+
     #[test]
     fn test_file_selection_serde_preserves_unresolved_input() -> TestResult {
         let selection = FileSelection::from_file_paths([
