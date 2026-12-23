@@ -1,3 +1,4 @@
+import hashlib
 import pathlib
 
 import pytest
@@ -26,6 +27,11 @@ def test_query_builder_without_session_config():
         .read_all()
     )
     assert result["id"].to_pylist() == [5, 7, 9]
+
+
+def test_query_builder_has_hash_functions():
+    result = QueryBuilder().execute("select md5('delta') as hash").read_all()
+    assert result["hash"].to_pylist() == [hashlib.md5(b"delta").hexdigest()]
 
 
 def test_query_builder_session_config_applies_override():
