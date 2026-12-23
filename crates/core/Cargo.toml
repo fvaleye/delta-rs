@@ -142,6 +142,8 @@ compression = [
     "datafusion/compression",
     "datafusion-datasource/compression",
 ]
+# DataFusion SQL hash functions (digest, md5, sha224, sha256, sha384, sha512).
+crypto_expressions = ["datafusion", "datafusion/crypto_expressions"]
 json = ["parquet/json"]
 python = []
 native-tls = ["delta_kernel_default_engine/native-tls"]

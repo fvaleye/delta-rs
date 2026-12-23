@@ -61,6 +61,7 @@
 //! - `datafusion-ext` - DEPRECATED: alias for `datafusion` feature.
 //! - `compression` - enable DataFusion's file compression codecs (gzip, bzip2, xz, zstd),
 //!   including liblzma. Not required to read or write Parquet.
+//! - `crypto_expressions` - enable DataFusion's SQL hash functions, such as `md5` and `sha256`.
 //!
 //! # Querying Delta Tables with Datafusion
 //!

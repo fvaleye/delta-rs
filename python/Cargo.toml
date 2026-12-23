@@ -103,6 +103,7 @@ path = "../crates/deltalake"
 version = "2"
 features = [
     "azure",
+    "crypto_expressions",
     "datafusion",
     "gcs",
     "hdfs",
