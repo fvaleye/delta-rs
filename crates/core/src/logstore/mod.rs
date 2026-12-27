@@ -828,7 +828,7 @@ impl<'de> Deserialize<'de> for LogStoreConfig {
 pub fn extract_version_from_filename(name: &str) -> Option<Version> {
     DELTA_LOG_REGEX
         .captures(name)
-        .map(|captures| captures.get(1).unwrap().as_str().parse().unwrap())
+        .and_then(|captures| captures.get(1).unwrap().as_str().parse().ok())
 }
 
 /// Default implementation for retrieving the latest version

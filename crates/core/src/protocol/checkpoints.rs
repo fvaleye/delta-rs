@@ -13,7 +13,7 @@ use regex::Regex;
 use tracing::{debug, error, warn};
 
 use crate::kernel::{Version, spawn_blocking_with_span};
-use crate::logstore::{DELTA_LOG_REGEX, LogStore, with_operation};
+use crate::logstore::{DELTA_LOG_REGEX, LogStore, extract_version_from_filename, with_operation};
 use crate::table::config::{TablePropertiesExt as _, TableProperty};
 use crate::{DeltaResult, DeltaTableError};
 use crate::{DeltaTable, open_table_with_version};
@@ -169,6 +169,9 @@ pub async fn cleanup_expired_logs_for(
         return Err(catalog_managed_maintenance_error("metadata cleanup"));
     }
     debug!("called cleanup_expired_logs_for");
+    if !has_deletable_logs(log_store, cutoff_timestamp).await? {
+        return Ok(0);
+    }
     let object_store = log_store.object_store();
     let log_path = log_store.log_path();
 
@@ -289,6 +292,38 @@ pub async fn cleanup_expired_logs_for(
 
     debug!("Deleted {} expired logs", deleted.len());
     Ok(deleted.len())
+}
+
+/// Check if there may be logs to delete, without listing the whole log.
+///
+/// If the store does not list files in version order, a cleanup can be missed.
+async fn has_deletable_logs(log_store: &dyn LogStore, cutoff_timestamp: i64) -> DeltaResult<bool> {
+    let start = log_store
+        .write_root_url()
+        .join("_delta_log/00000000000000000000")
+        .map_err(|e| DeltaTableError::Generic(e.to_string()))?;
+    let storage = log_store.engine().storage_handler();
+    spawn_blocking_with_span(move || {
+        let mut oldest_version = Version::MAX;
+        for file in storage.list_from(&start, None)? {
+            let file = file?;
+            let path = file.location.path();
+            if let Some(caps) = CHECKPOINT_REGEX.captures(path)
+                && caps[1].parse::<Version>().is_ok_and(|v| v > oldest_version)
+            {
+                return Ok(true);
+            }
+            if let Some(version) = extract_version_from_filename(path) {
+                if file.last_modified >= cutoff_timestamp {
+                    break;
+                }
+                oldest_version = oldest_version.min(version);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| DeltaTableError::Generic(e.to_string()))?
 }
 
 /// Parse `_last_checkpoint` JSON bytes into a [`LastCheckpointHint`].
@@ -846,6 +881,7 @@ mod tests {
         use std::collections::HashMap;
         use std::ops::Range;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use bytes::Bytes;
         use futures::StreamExt;
@@ -865,6 +901,7 @@ mod tests {
         struct MockObjectStoreWithMeta {
             inner: ObjectStoreRef,
             meta_overrides: HashMap<Path, ObjectMeta>,
+            files_listed: Arc<AtomicUsize>,
         }
 
         impl MockObjectStoreWithMeta {
@@ -872,6 +909,7 @@ mod tests {
                 Self {
                     inner,
                     meta_overrides: meta_map,
+                    files_listed: Arc::default(),
                 }
             }
         }
@@ -928,13 +966,7 @@ mod tests {
                 &self,
                 prefix: Option<&Path>,
             ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-                let overrides = self.meta_overrides.clone();
-                self.inner
-                    .list(prefix)
-                    .map(move |result| {
-                        result.map(|meta| overrides.get(&meta.location).cloned().unwrap_or(meta))
-                    })
-                    .boxed()
+                self.list_with_offset(prefix, &Path::default())
             }
 
             fn list_with_offset(
@@ -942,7 +974,15 @@ mod tests {
                 prefix: Option<&Path>,
                 offset: &Path,
             ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-                self.inner.list_with_offset(prefix, offset)
+                let overrides = self.meta_overrides.clone();
+                let files_listed = self.files_listed.clone();
+                self.inner
+                    .list_with_offset(prefix, offset)
+                    .map(move |result| {
+                        files_listed.fetch_add(1, Ordering::Relaxed);
+                        result.map(|meta| overrides.get(&meta.location).cloned().unwrap_or(meta))
+                    })
+                    .boxed()
             }
 
             async fn list_with_delimiter(
@@ -969,6 +1009,39 @@ mod tests {
             ) -> object_store::Result<()> {
                 self.inner.rename_opts(from, to, options).await
             }
+        }
+
+        #[tokio::test]
+        async fn test_cleanup_expired_logs_for_stops_listing_at_first_retained_version()
+        -> DeltaResult<()> {
+            let mut store =
+                MockObjectStoreWithMeta::with_meta_map(Arc::new(InMemory::new()), HashMap::new());
+            let expired_files = [
+                Path::from("_delta_log/00000000000000000000.checkpoint.parquet"),
+                Path::from("_delta_log/00000000000000000000.json"),
+            ];
+            for path in &expired_files {
+                store.put(path, vec![].into()).await?;
+                let mut meta = store.head(path).await?;
+                meta.last_modified = Utc.timestamp_millis_opt(100).unwrap();
+                store.meta_overrides.insert(path.clone(), meta);
+            }
+            for version in 1..10 {
+                let retained_file = Path::from(format!("_delta_log/{version:020}.json"));
+                store.put(&retained_file, vec![].into()).await?;
+            }
+            let files_listed = store.files_listed.clone();
+            let url = Url::parse("memory:///").unwrap();
+            let log_store = logstore_with(Arc::new(store), &url, StorageConfig::default())?;
+
+            let deleted = cleanup_expired_logs_for(9, &log_store, 101).await?;
+
+            assert_eq!(deleted, 0);
+            assert_eq!(
+                files_listed.load(Ordering::Relaxed),
+                expired_files.len() + 1
+            );
+            Ok(())
         }
 
         #[tokio::test]
