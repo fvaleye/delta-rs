@@ -2183,6 +2183,22 @@ mod tests {
         ];
         let actual = get_data(&table).await;
         assert_batches_sorted_eq!(&expected, &actual);
+
+        let (table, _metrics) = table
+            .delete()
+            .with_predicate("props IS NOT NULL")
+            .await
+            .unwrap();
+
+        let expected = [
+            "+----+-------+",
+            "| id | props |",
+            "+----+-------+",
+            "| D  |       |",
+            "+----+-------+",
+        ];
+        let actual = get_data(&table).await;
+        assert_batches_sorted_eq!(&expected, &actual);
     }
 
     #[tokio::test]
