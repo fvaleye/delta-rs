@@ -77,7 +77,6 @@ jobs:
 
   semver-check:
     name: SemVer Compliance
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       # v6.0.2
