@@ -589,8 +589,13 @@ pub(super) async fn plan_overwrite_rewrite(
                 });
             };
 
-            let matched_existing =
-                collect_matched_existing_files(snapshot, log_store, &files_scan).await?;
+            let matched_existing = MatchedExistingFiles::new(
+                files_scan
+                    .files
+                    .iter()
+                    .map(|file| MatchedExistingFile::from(file.to_add()))
+                    .collect(),
+            );
             diagnostics.matched_file_count = matched_existing.num_files();
 
             if matched_existing.is_empty() {
@@ -711,39 +716,6 @@ async fn collect_all_existing_files(
             .try_collect()
             .await?,
     ))
-}
-
-async fn collect_matched_existing_files(
-    snapshot: &Snapshot,
-    log_store: &LogStoreRef,
-    files_scan: &crate::delta_datafusion::MatchedFilesScan,
-) -> DeltaResult<MatchedExistingFiles> {
-    let table_root = Arc::new(snapshot.table_configuration().table_root().clone());
-    let valid_files = Arc::new(files_scan.files_set());
-    let files = snapshot
-        .active_adds(
-            log_store.as_ref(),
-            ActiveAddOptions {
-                predicate: Some(files_scan.delta_predicate.clone()),
-                stats: AddStatsPolicy::RawJson,
-            },
-        )
-        .try_filter_map(|file| {
-            let table_root = Arc::clone(&table_root);
-            let valid_files = Arc::clone(&valid_files);
-            async move {
-                let file_url = table_root
-                    .join(file.path_raw())
-                    .map_err(|err| DeltaTableError::Generic(format!("{err}")))?;
-                Ok(valid_files
-                    .contains(file_url.as_ref())
-                    .then(|| MatchedExistingFile::from(file.to_add())))
-            }
-        })
-        .try_collect()
-        .await?;
-
-    Ok(MatchedExistingFiles::new(files))
 }
 
 fn reserve_internal_write_marker_column(plans: &[&LogicalPlan], write_id: Uuid) -> String {

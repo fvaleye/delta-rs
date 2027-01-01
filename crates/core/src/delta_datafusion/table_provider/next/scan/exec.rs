@@ -3082,6 +3082,14 @@ mod tests {
             .await
             .expect_err("mismatched physical count must reject the scan");
         assert!(error.to_string().contains("physical row counts disagree"));
+
+        // Finding the files of this update does not open them.
+        let error = table
+            .update()
+            .with_update("id", "id + 1")
+            .await
+            .expect_err("mismatched physical count must reject the rewrite");
+        assert!(error.to_string().contains("physical row counts disagree"));
         Ok(())
     }
 

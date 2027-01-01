@@ -19,7 +19,6 @@
 //! ````
 
 use futures::future::BoxFuture;
-use futures::prelude::*;
 use itertools::Itertools;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -29,7 +28,7 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::{
     catalog::Session,
-    common::{Column, ScalarValue, ToDFSchema as _, exec_datafusion_err},
+    common::{Column, ScalarValue, ToDFSchema as _},
     error::DataFusionError,
     logical_expr::{
         ExprSchemable as _, Extension, LogicalPlan, LogicalPlanBuilder, UserDefinedLogicalNode,
@@ -68,7 +67,7 @@ use crate::{
         resolve_session_state,
     },
     kernel::{
-        Action, ActiveAddOptions, AddStatsPolicy, DataCheck as _, StructTypeExt as _,
+        Action, DataCheck as _, StructTypeExt as _,
         transaction::{CommitBuilder, CommitProperties, PROTOCOL},
     },
 };
@@ -435,38 +434,18 @@ async fn execute(
     metrics.num_updated_rows = get_metric(&update_count_metrics, UPDATE_ROW_COUNT);
     metrics.num_copied_rows = get_metric(&update_count_metrics, COPIED_ROW_COUNT);
 
-    let root_url = Arc::new(snapshot.table_configuration().table_root().clone());
-    let removes: Vec<_> = snapshot
-        .active_adds(
-            log_store.as_ref(),
-            ActiveAddOptions {
-                predicate: Some(files_scan.delta_predicate.clone()),
-                stats: AddStatsPolicy::RawJson,
-            },
-        )
-        .zip(stream::iter(std::iter::repeat((
-            root_url,
-            Arc::new(files_scan.files_set()),
-        ))))
-        .map(|(f, u)| f.map(|f| (f, u)))
-        .try_filter_map(|(f, (root, valid))| async move {
-            let url = root
-                .clone()
-                .join(f.path_raw())
-                .map_err(|e| exec_datafusion_err!("{e}"))?;
-            let is_valid = valid.contains(url.as_ref());
-            Ok(is_valid.then(|| Action::Remove(f.remove_action(true))))
-        })
-        .try_collect()
-        .await?;
-
     metrics.num_added_files = actions
         .iter()
         .filter(|action| matches!(action, Action::Add(_)))
         .count();
-    metrics.num_removed_files = removes.len();
+    metrics.num_removed_files = files_scan.files.len();
 
-    actions.extend(removes);
+    actions.extend(
+        files_scan
+            .files
+            .iter()
+            .map(|file| Action::Remove(file.remove_action(true))),
+    );
 
     metrics.execution_time_ms = Instant::now().duration_since(exec_start).as_millis() as u64;
 

@@ -38,7 +38,11 @@ impl MatchedFilesScan {
     }
 
     pub fn files_set(&self) -> HashSet<String> {
-        self.0.files_set()
+        self.0
+            .files
+            .iter()
+            .map(|file| file.path().into_owned())
+            .collect()
     }
 
     pub fn predicate(&self) -> &Expr {

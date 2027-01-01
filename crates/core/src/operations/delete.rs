@@ -41,8 +41,8 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::ToDFSchema as _;
 use datafusion::common::tree_node::TreeNode;
-use datafusion::common::{ToDFSchema as _, exec_datafusion_err};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
@@ -52,7 +52,7 @@ use datafusion::physical_plan::{ExecutionPlan, metrics::MetricBuilder};
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion::prelude::Expr;
 use futures::future::BoxFuture;
-use futures::{StreamExt as _, TryStreamExt, stream};
+use futures::{StreamExt as _, TryStreamExt};
 use parquet::file::properties::WriterProperties;
 use serde::Serialize;
 
@@ -548,30 +548,11 @@ async fn execute(
         return Ok((vec![], metrics));
     };
 
-    let root_url = Arc::new(snapshot.table_configuration().table_root().clone());
-    let removes: Vec<_> = snapshot
-        .active_adds(
-            log_store.as_ref(),
-            ActiveAddOptions {
-                predicate: Some(files_scan.delta_predicate.clone()),
-                stats: AddStatsPolicy::RawJson,
-            },
-        )
-        .zip(stream::iter(std::iter::repeat((
-            root_url,
-            Arc::new(files_scan.files_set()),
-        ))))
-        .map(|(f, u)| f.map(|f| (f, u)))
-        .try_filter_map(|(f, (root, valid))| async move {
-            let url = root
-                .clone()
-                .join(f.path_raw())
-                .map_err(|e| exec_datafusion_err!("{e}"))?;
-            let is_valid = valid.contains(url.as_ref());
-            Ok(is_valid.then(|| Action::Remove(f.remove_action(true))))
-        })
-        .try_collect()
-        .await?;
+    let removes: Vec<_> = files_scan
+        .files
+        .iter()
+        .map(|file| Action::Remove(file.remove_action(true)))
+        .collect();
     metrics.num_removed_files = removes.len();
 
     let counted_scan = LogicalPlan::Extension(Extension {

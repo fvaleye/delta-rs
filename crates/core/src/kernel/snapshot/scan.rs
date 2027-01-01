@@ -500,10 +500,10 @@ impl Scan {
         &self,
         engine: Arc<dyn Engine>,
         materialized_files: Option<&Arc<MaterializedFiles>>,
-        seed_rows: Option<&(Version, RecordBatch)>,
+        seed_rows: Option<&(Version, Vec<RecordBatch>)>,
     ) -> SendableScanMetadataStream {
         if let Some((version, rows)) = seed_rows {
-            let rows = Box::new(std::iter::once(rows.clone()));
+            let rows = Box::new(rows.clone().into_iter());
             return self.scan_metadata_from(engine, *version, rows, None);
         }
         match materialized_files.and_then(|materialized_files| materialized_files.full_table_seed())

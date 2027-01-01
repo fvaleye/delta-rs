@@ -3,6 +3,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
+use arrow::compute::filter_record_batch;
 use arrow::datatypes::StringViewType;
 use arrow_array::{Array, GenericByteViewArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -16,7 +17,6 @@ use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility
 use datafusion::optimizer::simplify_expressions::simplify_predicates;
 use datafusion::physical_plan::collect_partitioned;
 use datafusion::prelude::{cast, lit};
-use delta_kernel::Predicate;
 use futures::TryStreamExt as _;
 use itertools::Itertools;
 use percent_encoding::percent_decode_str;
@@ -277,9 +277,7 @@ pub(crate) fn analyze_predicate_for_find_files(
 
 struct MatchingFilesScanSeed {
     valid_files: Vec<GenericByteViewArray<StringViewType>>,
-    file_skipping_predicates: Vec<Expr>,
     predicate: Expr,
-    delta_predicate: Arc<Predicate>,
 }
 
 async fn collect_matching_files(
@@ -296,17 +294,11 @@ async fn collect_matching_files(
             .metadata()
             .partition_columns(),
     )?;
-    let skipping_pred = analysis.simplified_terms.clone();
-    let delta_predicate = Arc::new(Predicate::and_from(
-        skipping_pred
-            .iter()
-            .flat_map(|term| to_delta_predicate(term).ok()),
-    ));
     let predicate = analysis.predicate();
 
     let mut builder = DeltaScanNext::builder()
         .with_snapshot(snapshot.clone())
-        .with_file_skipping_predicates(skipping_pred.clone())
+        .with_file_skipping_predicates(analysis.simplified_terms)
         .with_file_column(file_column_name);
     if let Some(log_store) = log_store {
         builder = builder.with_log_store(log_store.clone());
@@ -340,9 +332,7 @@ async fn collect_matching_files(
 
     Ok(Some(MatchingFilesScanSeed {
         valid_files,
-        file_skipping_predicates: skipping_pred,
         predicate,
-        delta_predicate,
     }))
 }
 
@@ -594,31 +584,15 @@ async fn scan_memory_table(
 pub(crate) struct MatchedFilesScan {
     /// A logical plan to perform a scan over all matched filed
     plan: LogicalPlan,
-    /// Arrays containing the matched file names.
-    valid_files: Vec<GenericByteViewArray<StringViewType>>,
+    /// The matched files.
+    pub(crate) files: Vec<LogicalFileView>,
     /// The optimized predicate used to find files with some maatching data
     pub(crate) predicate: Expr,
-    /// A kernel version of the predicate.
-    ///
-    /// This predicate may be a subset of the optimized predicate, since
-    /// we do not (yet) have full coverage to translate datafusion to
-    /// kernel predicates.
-    pub(crate) delta_predicate: Arc<Predicate>,
 }
 
 impl MatchedFilesScan {
     pub(crate) fn scan(&self) -> &LogicalPlan {
         &self.plan
-    }
-
-    /// Create a HashSet containing all files included in this scan.
-    ///
-    /// Files are referenced using fully qualified URLs.
-    pub(crate) fn files_set(&self) -> HashSet<String> {
-        self.valid_files
-            .iter()
-            .flat_map(|arr| arr.iter().flatten().map(|v| v.to_string()))
-            .collect()
     }
 }
 
@@ -635,9 +609,8 @@ impl MatchedFilesScan {
 ///
 /// Otherwise:
 /// - The logical plan for reading data from matched files only.
-/// - The set of matched file URLs.
+/// - The matched files.
 /// - The potentially simplified predicate applied when matching data.
-/// - A kernel predicate (best effort) which can be used to filter log replays.
 pub(crate) async fn scan_files_where_matches(
     session: &dyn Session,
     snapshot: &Snapshot,
@@ -657,27 +630,60 @@ pub(crate) async fn scan_files_where_matches(
     };
     let MatchingFilesScanSeed {
         valid_files,
-        file_skipping_predicates,
         predicate,
-        delta_predicate,
     } = matches;
+    let valid_files: HashSet<String> = valid_files
+        .iter()
+        .flat_map(|arr| arr.iter().flatten().map(|v| v.to_string()))
+        .collect();
+
+    let table_root = snapshot.table_configuration().table_root();
+    let mut rows = Vec::new();
+    for batch in snapshot
+        .active_add_batches(
+            log_store.as_ref(),
+            ActiveAddOptions {
+                predicate: None,
+                // The removes carry no statistics, and the rewrite reads all of the matched files.
+                stats: AddStatsPolicy::None,
+            },
+        )
+        .await?
+    {
+        let matched = (0..batch.num_rows())
+            .map(|row| {
+                let file = LogicalFileView::new(batch.clone(), row);
+                let url = table_root
+                    .join(file.path_raw())
+                    .map_err(|err| DeltaTableError::Generic(err.to_string()))?;
+                Ok(valid_files.contains(url.as_str()))
+            })
+            .collect::<DeltaResult<Vec<_>>>()?;
+        rows.push(filter_record_batch(&batch, &matched.into())?);
+    }
+    let files: Vec<_> = rows
+        .iter()
+        .flat_map(|batch| (0..batch.num_rows()).map(|row| LogicalFileView::new(batch.clone(), row)))
+        .collect();
 
     // Create a table scan limited to the matched files by forwarding an explicit
     // file selection into the table provider.
-    let file_selection = FileSelection::from_file_paths(
-        valid_files
-            .iter()
-            .flat_map(|arr| arr.iter().flatten().map(|v| v.to_string())),
-    )
-    .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
-    let selected_provider = DeltaScanNext::builder()
+    let file_selection = FileSelection::from_file_paths(valid_files)
+        .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
+    let mut selected_provider = DeltaScanNext::builder()
         .with_snapshot(snapshot.clone())
-        .with_file_skipping_predicates(file_skipping_predicates)
         .with_file_column(FILE_ID_COLUMN_DEFAULT)
         .with_log_store(log_store)
         .build()
         .await?
         .with_file_selection(file_selection);
+    // The scan checks deletion vectors against the row counts in the statistics.
+    if files
+        .iter()
+        .all(|file| file.deletion_vector_descriptor().is_none())
+    {
+        selected_provider = selected_provider.with_seed_rows(snapshot.version(), rows);
+    }
     let selected_table_source = provider_as_source(Arc::new(selected_provider));
 
     let plan = LogicalPlanBuilder::scan("source", selected_table_source, None)?
@@ -686,9 +692,8 @@ pub(crate) async fn scan_files_where_matches(
 
     Ok(Some(MatchedFilesScan {
         plan,
-        valid_files,
+        files,
         predicate,
-        delta_predicate,
     }))
 }
 
@@ -1387,19 +1392,26 @@ mod tests {
         assert!(!snapshot.has_materialized_files_for_test());
         let scan =
             scan_files_where_matches(&session, &snapshot, log_store, col("value").gt(lit(0i32)))
-                .await?;
+                .await?
+                .expect("matching files");
         let scan_replay_reads = drain_recorded_ops(&mut operations)
             .await
             .into_iter()
             .filter(|op| op.is_log_replay_read())
             .count();
 
-        assert!(scan.is_some());
         assert!(
             scan_replay_reads <= 2 * single_replay_reads,
             "matched file scan planning read the log {scan_replay_reads} times; limit {}",
             2 * single_replay_reads
         );
+        session.create_physical_plan(scan.scan()).await?;
+        let rewrite_replay_reads = drain_recorded_ops(&mut operations)
+            .await
+            .into_iter()
+            .filter(|op| op.is_log_replay_read())
+            .count();
+        assert_eq!(rewrite_replay_reads, 0);
         assert!(!snapshot.has_materialized_files_for_test());
         Ok(())
     }
