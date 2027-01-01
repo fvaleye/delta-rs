@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use futures::TryStreamExt;
 use futures::future::BoxFuture;
+use futures::{StreamExt as _, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use serde::Serialize;
@@ -336,19 +336,21 @@ async fn check_files_available(
     object_store: &dyn ObjectStore,
     files: &Vec<Add>,
 ) -> DeltaResult<()> {
-    for file in files {
-        let file_path = Path::parse(file.path.clone())?;
-        match object_store.head(&file_path).await {
-            Ok(_) => {}
-            Err(ObjectStoreError::NotFound { .. }) => {
-                return Err(DeltaTableError::from(RestoreError::MissingDataFile(
-                    file.path.clone(),
-                )));
+    stream::iter(files)
+        .map(|file| async move {
+            let file_path = Path::parse(&file.path)?;
+            match object_store.head(&file_path).await {
+                Ok(_) => Ok(()),
+                Err(ObjectStoreError::NotFound { .. }) => Err(DeltaTableError::from(
+                    RestoreError::MissingDataFile(file.path.clone()),
+                )),
+                Err(e) => Err(DeltaTableError::from(e)),
             }
-            Err(e) => return Err(DeltaTableError::from(e)),
-        }
-    }
-    Ok(())
+        })
+        .buffered(10)
+        .boxed()
+        .try_collect()
+        .await
 }
 
 impl std::future::IntoFuture for RestoreBuilder {
@@ -384,6 +386,12 @@ impl std::future::IntoFuture for RestoreBuilder {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
+
+    use object_store::PutPayload;
+    use object_store::memory::InMemory;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+    use tokio::time::Instant;
 
     use super::*;
     use crate::kernel::EagerSnapshot;
@@ -501,6 +509,33 @@ mod tests {
         .await?;
 
         Ok((table, target_add, current_add))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn check_files_available_checks_ten_files_at_a_time() -> DeltaResult<()> {
+        let object_store = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_get_per_call: Duration::from_secs(1),
+                ..Default::default()
+            },
+        );
+        let files: Vec<_> = (0..20)
+            .map(|i| crate::test_utils::make_test_add(format!("{i}.parquet"), &[], 0))
+            .collect();
+        for file in &files[..19] {
+            let path = Path::parse(&file.path)?;
+            object_store.put(&path, PutPayload::new()).await?;
+        }
+
+        let start = Instant::now();
+        let error = check_files_available(&object_store, &files)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("19.parquet"), "{error}");
+        assert_eq!(start.elapsed().as_secs(), 2);
+        Ok(())
     }
 
     fn normalize_adds(mut adds: Vec<Add>) -> DeltaResult<Vec<serde_json::Value>> {
