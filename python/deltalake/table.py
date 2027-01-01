@@ -1461,15 +1461,6 @@ class DeltaTable:
 
         from deltalake.fs import DeltaStorageHandler
 
-        if not filesystem:
-            filesystem = pa_fs.PyFileSystem(
-                DeltaStorageHandler.from_table(
-                    self._table,
-                    self._storage_options,
-                    self._table.get_add_file_sizes(),
-                )
-            )
-
         format = ParquetFileFormat(
             read_options=parquet_read_options,
             default_fragment_scan_options=ParquetFragmentScanOptions(pre_buffer=True),
@@ -1480,15 +1471,26 @@ class DeltaTable:
                 self.schema().to_arrow(as_large_types=as_large_types)
             )
 
+        files = self._table.dataset_partitions(
+            schema, self._encode_file_pruning_predicate(file_pruning_predicate)
+        )
+
+        if not filesystem:
+            filesystem = pa_fs.PyFileSystem(
+                DeltaStorageHandler.from_table(
+                    self._table,
+                    self._storage_options,
+                    {file: size for file, size, _ in files},
+                )
+            )
+
         fragments = [
             format.make_fragment(
                 file,
                 filesystem=filesystem,
                 partition_expression=part_expression,
             )
-            for file, part_expression in self._table.dataset_partitions(
-                schema, self._encode_file_pruning_predicate(file_pruning_predicate)
-            )
+            for file, _, part_expression in files
         ]
 
         dictionary_columns = format.read_options.dictionary_columns or set()
