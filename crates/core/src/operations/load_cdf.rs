@@ -39,6 +39,9 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
 use delta_kernel::table_features::ColumnMappingMode;
+use futures::future::join_all;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt as _, TryStreamExt as _};
 use object_store::path::Path;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -158,8 +161,10 @@ impl CdfLoadBuilder {
 
     async fn calculate_earliest_version(&self, snapshot: &Snapshot) -> DeltaResult<Version> {
         let ts = self.starting_timestamp.unwrap_or(DateTime::UNIX_EPOCH);
-        for v in 0..snapshot.version() {
-            if let Ok(actions) = self.read_commit_actions(v).await
+        let versions = 0..snapshot.version();
+        let mut commits = self.read_commits(versions.clone());
+        for v in versions {
+            if let Some(Ok(actions)) = commits.next().await
                 && actions
                     .iter()
                     .any(|action| Self::timestamp_in_range(action, ts))
@@ -168,6 +173,27 @@ impl CdfLoadBuilder {
             }
         }
         Ok(0)
+    }
+
+    /// Read the commits in order, 10 at a time.
+    ///
+    /// A group is complete before its first commit is returned. No request is left waiting
+    /// while the caller sends others, which could deadlock a store that limits concurrency.
+    fn read_commits<'a>(
+        &'a self,
+        versions: impl Iterator<Item = Version> + Send + 'a,
+    ) -> BoxStream<'a, DeltaResult<Vec<Action>>> {
+        stream::iter(versions)
+            .chunks(10)
+            .then(|versions| {
+                join_all(
+                    versions
+                        .into_iter()
+                        .map(|version| self.read_commit_actions(version)),
+                )
+            })
+            .flat_map(stream::iter)
+            .boxed()
     }
 
     async fn read_commit_actions(&self, version: Version) -> DeltaResult<Vec<Action>> {
@@ -304,12 +330,16 @@ impl CdfLoadBuilder {
         );
         log::debug!("starting version = {start}, ending version = {end:?}");
 
+        let mut commits = self.read_commits((start..=end).filter(|v| *v != latest_version));
         let mut cdf_checked = false;
         for version in start..=end {
             let version_actions = if version == latest_version {
                 std::mem::take(&mut latest_version_actions)
             } else {
-                self.read_commit_actions(version).await?
+                commits
+                    .try_next()
+                    .await?
+                    .ok_or(DeltaTableError::InvalidVersion(version))?
             };
 
             let mut ts = 0;
@@ -1467,6 +1497,53 @@ pub(crate) mod tests {
             ],
             &batches
         }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn planning_reads_ten_commits_at_a_time() -> TestResult {
+        use crate::logstore::{commit_uri_from_version, default_logstore};
+        use object_store::ObjectStoreExt as _;
+        use object_store::memory::InMemory;
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        use std::time::Duration;
+
+        let store = Arc::new(ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig::default(),
+        ));
+        let log_store = default_logstore(
+            store.clone(),
+            store.clone(),
+            &Url::parse("memory:///")?,
+            &Default::default(),
+        );
+        let mut table = DeltaTable::new(log_store.clone())
+            .create()
+            .with_columns(get_delta_schema().fields().cloned())
+            .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+            .await?;
+        // Later than the commit that creates the table.
+        let timestamp = |version| 1_000_000_000_000_000 + version as i64;
+        for version in 1..=20 {
+            let commit = format!(r#"{{"commitInfo":{{"timestamp":{}}}}}"#, timestamp(version));
+            store
+                .put(&commit_uri_from_version(Some(version)), commit.into())
+                .await?;
+        }
+        table.update_state().await?;
+        let builder = CdfLoadBuilder::new(log_store, None)
+            .with_starting_timestamp(DateTime::from_timestamp_millis(timestamp(20)).unwrap());
+
+        store.config_mut(|config| config.wait_get_per_call = Duration::from_secs(1));
+        let start = tokio::time::Instant::now();
+        builder
+            .determine_files_to_read(table.state()?.snapshot(), None)
+            .await?;
+
+        // One read of the latest commit, then two groups of ten to find the first version and two
+        // to collect the changes.
+        assert_eq!(start.elapsed().as_secs(), 1 + 2 + 2);
         Ok(())
     }
 
