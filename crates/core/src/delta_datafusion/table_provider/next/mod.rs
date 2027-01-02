@@ -503,7 +503,7 @@ pub struct DeltaScan {
     #[serde(skip)]
     runtime_file_filter: Option<RuntimeFileFilter>,
     #[serde(skip)]
-    seed_rows: Option<(Version, Vec<RecordBatch>)>,
+    seed_rows: Option<(Version, RecordBatch)>,
 }
 
 /// Deletion vector selection for one data file.
@@ -569,13 +569,13 @@ impl DeltaScan {
     /// Replay only the files of these log replay rows, which were read at `version`,
     /// without reading the log for them. See [`crate::kernel::LogicalFileView::scan_rows`].
     /// The rows must cover the file selection. A new file selection removes them.
-    pub(crate) fn with_seed_rows(mut self, version: Version, rows: Vec<RecordBatch>) -> Self {
+    pub(crate) fn with_seed_rows(mut self, version: Version, rows: RecordBatch) -> Self {
         self.seed_rows = Some((version, rows));
         self
     }
 
     #[cfg(test)]
-    pub(crate) fn seed_rows(&self) -> Option<&(Version, Vec<RecordBatch>)> {
+    pub(crate) fn seed_rows(&self) -> Option<&(Version, RecordBatch)> {
         self.seed_rows.as_ref()
     }
 
@@ -591,7 +591,7 @@ impl DeltaScan {
             .and_then(|files| files.seed_rows_for(adds.iter().map(|add| add.path.as_str())));
         let scan = self.with_file_selection(FileSelection::from_adds(adds));
         match seed_rows {
-            Some((version, rows)) => scan.with_seed_rows(version, vec![rows]),
+            Some((version, rows)) => scan.with_seed_rows(version, rows),
             None => scan,
         }
     }
@@ -1524,7 +1524,10 @@ mod tests {
                     .clone()
                     .with_runtime_file_filter(RuntimeFileFilter::default()),
             ),
-            ("seed rows", provider.with_seed_rows(0, vec![])),
+            (
+                "seed rows",
+                provider.with_seed_rows(0, RecordBatch::new_empty(Arc::new(Schema::empty()))),
+            ),
         ] {
             let result = target
                 .insert_into(&state, input.clone(), InsertOp::Overwrite)
@@ -2583,10 +2586,7 @@ mod tests {
             .build()
             .await?;
         assert_eq!(
-            provider
-                .seed_rows
-                .as_ref()
-                .map(|(_, rows)| rows[0].num_rows()),
+            provider.seed_rows.as_ref().map(|(_, rows)| rows.num_rows()),
             Some(selected.len())
         );
 

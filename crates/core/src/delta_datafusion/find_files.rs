@@ -3,7 +3,6 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
-use arrow::compute::filter_record_batch;
 use arrow::datatypes::StringViewType;
 use arrow_array::{Array, GenericByteViewArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -17,6 +16,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Volatility
 use datafusion::optimizer::simplify_expressions::simplify_predicates;
 use datafusion::physical_plan::collect_partitioned;
 use datafusion::prelude::{cast, lit};
+use delta_kernel::Predicate;
 use futures::TryStreamExt as _;
 use itertools::Itertools;
 use percent_encoding::percent_decode_str;
@@ -24,7 +24,6 @@ use tracing::*;
 
 use crate::delta_datafusion::engine::to_delta_predicate;
 use crate::delta_datafusion::logical::LogicalPlanBuilderExt as _;
-use crate::delta_datafusion::table_provider::next::{FileSelection, MissingSelectedFilePolicy};
 use crate::delta_datafusion::{
     DataFusionMixins as _, DeltaScanNext, FILE_ID_COLUMN_DEFAULT, PATH_COLUMN, get_path_column,
     normalize_path_as_file_id, resolve_file_column_name,
@@ -637,50 +636,55 @@ pub(crate) async fn scan_files_where_matches(
         .flat_map(|arr| arr.iter().flatten().map(|v| v.to_string()))
         .collect();
 
+    let partition_terms: Vec<_> = extract_partition_only_predicate(
+        predicate.clone(),
+        snapshot.metadata().partition_columns(),
+    )?
+    .into_iter()
+    .flat_map(|(partition_predicate, _)| split_conjunction_owned(partition_predicate))
+    .filter_map(|term| to_delta_predicate(&term).ok())
+    .collect();
+    // The removes and the rewrite need no statistics, but the log read prunes partitions only
+    // with them.
+    let options = if partition_terms.is_empty() {
+        ActiveAddOptions {
+            predicate: None,
+            stats: AddStatsPolicy::None,
+        }
+    } else {
+        ActiveAddOptions {
+            predicate: Some(Arc::new(Predicate::and_from(partition_terms))),
+            stats: AddStatsPolicy::RawJson,
+        }
+    };
     let table_root = snapshot.table_configuration().table_root();
-    let mut rows = Vec::new();
-    for batch in snapshot
-        .active_add_batches(
-            log_store.as_ref(),
-            ActiveAddOptions {
-                predicate: None,
-                // The removes carry no statistics, and the rewrite reads all of the matched files.
-                stats: AddStatsPolicy::None,
-            },
-        )
-        .await?
-    {
-        let matched = (0..batch.num_rows())
-            .map(|row| {
-                let file = LogicalFileView::new(batch.clone(), row);
-                let url = table_root
-                    .join(file.path_raw())
-                    .map_err(|err| DeltaTableError::Generic(err.to_string()))?;
-                Ok(valid_files.contains(url.as_str()))
-            })
-            .collect::<DeltaResult<Vec<_>>>()?;
-        rows.push(filter_record_batch(&batch, &matched.into())?);
-    }
-    let files: Vec<_> = rows
-        .iter()
-        .flat_map(|batch| (0..batch.num_rows()).map(|row| LogicalFileView::new(batch.clone(), row)))
-        .collect();
+    let files: Vec<_> = snapshot
+        .active_adds(log_store.as_ref(), options)
+        .try_filter_map(|file| {
+            let is_matched = table_root
+                .join(file.path_raw())
+                .map(|url| valid_files.contains(url.as_str()))
+                .map_err(|err| DeltaTableError::Generic(err.to_string()));
+            async move { Ok(is_matched?.then_some(file)) }
+        })
+        .try_collect()
+        .await?;
 
     // Create a table scan limited to the matched files by forwarding an explicit
     // file selection into the table provider.
-    let file_selection = FileSelection::from_file_paths(valid_files)
-        .with_missing_file_policy(MissingSelectedFilePolicy::Ignore);
     let mut selected_provider = DeltaScanNext::builder()
         .with_snapshot(snapshot.clone())
         .with_file_column(FILE_ID_COLUMN_DEFAULT)
         .with_log_store(log_store)
         .build()
         .await?
-        .with_file_selection(file_selection);
-    // The scan checks deletion vectors against the row counts in the statistics.
+        .with_file_paths(valid_files);
+    // Without these rows the scan reads the log to find its files. It has to for deletion
+    // vectors, which it checks against the row counts in the statistics.
     if files
         .iter()
         .all(|file| file.deletion_vector_descriptor().is_none())
+        && let Ok(rows) = LogicalFileView::scan_rows(&files.iter().collect::<Vec<_>>())
     {
         selected_provider = selected_provider.with_seed_rows(snapshot.version(), rows);
     }

@@ -679,7 +679,7 @@ impl SelectedFileScanFactory {
             .with_adds(files.iter().cloned());
         // Without the rows of the bin the scan reads the log to find its files.
         Ok(match &files.scan_rows {
-            Some(rows) => provider.with_seed_rows(self.version, vec![rows.clone()]),
+            Some(rows) => provider.with_seed_rows(self.version, rows.clone()),
             None => provider,
         })
     }
